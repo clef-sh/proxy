@@ -1,0 +1,26 @@
+{
+  "name": "@clef-sh/proxy-darwin-arm64",
+  "version": "0.0.0",
+  "description": "Bundled clef-proxy binary for macOS ARM64 (Apple Silicon)",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "bin/clef-proxy",
+  "files": [
+    "README.md",
+    "bin/clef-proxy",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/clef-sh/proxy"
+  },
+  "license": "MIT"
+}

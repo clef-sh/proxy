@@ -1,0 +1,26 @@
+{
+  "name": "@clef-sh/proxy-win32-x64",
+  "version": "0.0.0",
+  "description": "Bundled clef-proxy binary for Windows x64",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "bin/clef-proxy.exe",
+  "files": [
+    "README.md",
+    "bin/clef-proxy.exe",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/clef-sh/proxy"
+  },
+  "license": "MIT"
+}

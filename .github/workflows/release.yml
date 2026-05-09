@@ -1,0 +1,209 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: make test
+
+  create-release:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "${{ github.ref_name }}" \
+            --generate-notes
+
+  build:
+    needs: create-release
+    strategy:
+      matrix:
+        include:
+          - platform: darwin-arm64
+            goos: darwin
+            goarch: arm64
+            bin_name: clef-proxy
+          - platform: darwin-x64
+            goos: darwin
+            goarch: amd64
+            bin_name: clef-proxy
+          - platform: linux-x64
+            goos: linux
+            goarch: amd64
+            bin_name: clef-proxy
+          - platform: linux-arm64
+            goos: linux
+            goarch: arm64
+            bin_name: clef-proxy
+          - platform: win32-x64
+            goos: windows
+            goarch: amd64
+            bin_name: clef-proxy.exe
+
+    # Pure Go: every platform cross-compiles cleanly from any host. We use
+    # ubuntu-latest for all targets to keep the matrix uniform and fast.
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          LDFLAGS="-s -w -X github.com/clef-sh/proxy/internal/version.Version=${VERSION}"
+          go build -ldflags "${LDFLAGS}" -o "${{ matrix.bin_name }}" ./cmd/clef-proxy
+
+      - name: Upload binary to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ASSET="${{ matrix.bin_name }}"
+          case "$ASSET" in
+            *.exe) RELEASE_NAME="clef-proxy-${{ matrix.platform }}.exe" ;;
+            *)     RELEASE_NAME="clef-proxy-${{ matrix.platform }}" ;;
+          esac
+          cp "$ASSET" "$RELEASE_NAME"
+          sha256sum "$RELEASE_NAME" > "${RELEASE_NAME}.sha256"
+          gh release upload "${{ github.ref_name }}" \
+            "$RELEASE_NAME" \
+            "${RELEASE_NAME}.sha256" \
+            --clobber
+
+  publish-npm:
+    needs: build
+    environment: prod
+    strategy:
+      matrix:
+        include:
+          - platform: darwin-arm64
+            os: macos-latest
+            bin_name: clef-proxy
+          # darwin-x64 runs under Rosetta 2 (preinstalled on macos-latest)
+          # for the --version smoke check.
+          - platform: darwin-x64
+            os: macos-latest
+            bin_name: clef-proxy
+          - platform: linux-x64
+            os: ubuntu-latest
+            bin_name: clef-proxy
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            bin_name: clef-proxy
+          - platform: win32-x64
+            os: windows-latest
+            bin_name: clef-proxy.exe
+
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Node 24 (Active LTS) ships with npm 11.x, which supports
+      # trusted-publisher OIDC auth.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download release binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ matrix.platform }}" = "win32-x64" ]; then
+            ASSET="clef-proxy-${{ matrix.platform }}.exe"
+          else
+            ASSET="clef-proxy-${{ matrix.platform }}"
+          fi
+          gh release download "${{ github.ref_name }}" \
+            --pattern "$ASSET" \
+            --pattern "${ASSET}.sha256" \
+            --dir "platforms/proxy-${{ matrix.platform }}/bin"
+
+          mv "platforms/proxy-${{ matrix.platform }}/bin/$ASSET" \
+             "platforms/proxy-${{ matrix.platform }}/bin/${{ matrix.bin_name }}"
+          chmod +x "platforms/proxy-${{ matrix.platform }}/bin/${{ matrix.bin_name }}"
+
+      - name: Verify checksum
+        run: |
+          cd "platforms/proxy-${{ matrix.platform }}/bin"
+          case "${{ matrix.bin_name }}" in
+            *.exe) ASSET="clef-proxy-${{ matrix.platform }}.exe" ;;
+            *)     ASSET="clef-proxy-${{ matrix.platform }}" ;;
+          esac
+          EXPECTED=$(cut -d' ' -f1 "${ASSET}.sha256")
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL=$(sha256sum "${{ matrix.bin_name }}" | cut -d' ' -f1)
+          else
+            ACTUAL=$(shasum -a 256 "${{ matrix.bin_name }}" | cut -d' ' -f1)
+          fi
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::Checksum mismatch: expected=$EXPECTED actual=$ACTUAL"
+            exit 1
+          fi
+          echo "Checksum OK: $ACTUAL"
+          rm -f "${ASSET}.sha256"
+
+      - name: Verify binary runs
+        run: |
+          BIN="platforms/proxy-${{ matrix.platform }}/bin/${{ matrix.bin_name }}"
+          "$BIN" --version
+
+      - name: Stamp version into package.json
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cd "platforms/proxy-${{ matrix.platform }}"
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf-8'));
+            pkg.version = '${VERSION}';
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          "
+
+      - name: Publish to npm
+        # Tokenless: uses npm trusted publishers via OIDC. Each scoped
+        # package (@clef-sh/proxy-*) must have this repo+workflow
+        # configured as a trusted publisher on npmjs.com.
+        working-directory: platforms/proxy-${{ matrix.platform }}
+        run: npm publish --provenance --access public
