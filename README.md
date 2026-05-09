@@ -32,8 +32,9 @@ in the `clef-sh/clef` repo for the full architecture.
 | `ca path` | ✅ |
 | `ca export --format pem\|der\|der-base64 [--out <path>]` | ✅ |
 | `ca regenerate --confirm` | ✅ |
+| Internal agent client (Ready, Services, Secret) | ✅ |
 | `serve` (TLS interception, injection, audit) | stub — exits 1 |
-| Internal agent client, host allowlist, upstream chaining, Lambda | stub |
+| Host allowlist, upstream chaining, Lambda | stub |
 
 ## Building
 
