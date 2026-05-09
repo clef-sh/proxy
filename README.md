@@ -24,9 +24,16 @@ in the `clef-sh/clef` repo for the full architecture.
 
 ## Status
 
-**Phase 1 — research preview.** Scaffold landed; feature implementation
-is in progress. The binary builds and reports `--version` and `ca path`
-correctly, but `serve` and the rest of the CA subcommands are stubbed.
+**Phase 1 — research preview.** Implementation is in progress.
+
+| Surface | Status |
+| ---- | ---- |
+| `--version`, `--help` | ✅ |
+| `ca path` | ✅ |
+| `ca export --format pem\|der\|der-base64 [--out <path>]` | ✅ |
+| `ca regenerate --confirm` | ✅ |
+| `serve` (TLS interception, injection, audit) | stub — exits 1 |
+| Internal agent client, host allowlist, upstream chaining, Lambda | stub |
 
 ## Building
 
