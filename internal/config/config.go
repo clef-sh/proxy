@@ -10,9 +10,41 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"time"
 )
+
+// Locked defaults (PRD §5.1.10, Q11 sign-off 2026-05-08).
+const (
+	// DefaultPort is the locked default listen port.
+	DefaultPort = 8888
+
+	// DefaultDrainTimeout is the graceful-shutdown deadline outside Lambda.
+	DefaultDrainTimeout = 5 * time.Second
+
+	// LambdaDrainTimeout is the graceful-shutdown deadline in Lambda.
+	// AWS gives shutdown extensions ~2s; 1s leaves margin.
+	LambdaDrainTimeout = 1 * time.Second
+
+	// MaxDrainTimeout is a sanity cap. A 60s drain is unreasonable for any
+	// supervised process and almost always indicates a misconfiguration.
+	MaxDrainTimeout = 60 * time.Second
+)
+
+// Audit destination labels (PRD §5.1.9).
+const (
+	AuditDestinationStdout = "stdout"
+	AuditDestinationFile   = "file"
+)
+
+// IsLambda reports whether the proxy is running inside an AWS Lambda
+// execution environment. Used both by config (to gate
+// lambda_loopback_only and pick drain default) and by the daemon
+// (to suppress the loopback-auth requirement).
+func IsLambda() bool {
+	return os.Getenv("AWS_LAMBDA_FUNCTION_NAME") != ""
+}
 
 // Config is the runtime config block written by the agent on spawn.
 //
@@ -103,10 +135,12 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 	return json.Marshal(time.Duration(d).String())
 }
 
-// Load reads the JSON config from path and immediately unlinks the file.
-// The agent writes the file via os.CreateTemp and relies on us to remove
-// it after read so secrets in any future expanded fields don't linger on
-// disk.
+// Load reads the JSON config from path, immediately unlinks the file,
+// applies defaults, and validates. Returns a ready-to-use config or an
+// error pinpointing the offending field.
+//
+// The agent writes the file via os.CreateTemp; we unlink on our end so
+// secrets in any future expanded fields don't linger on disk.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -121,5 +155,92 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
 
+	if err := cfg.applyDefaults(); err != nil {
+		return nil, fmt.Errorf("config %q: %w", path, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("config %q: %w", path, err)
+	}
+
 	return &cfg, nil
+}
+
+// Validate returns the first violation found in c, or nil. Run after
+// applyDefaults so zero-values for defaulted fields don't generate
+// spurious errors.
+func (c *Config) Validate() error {
+	if c.Listen.Port < 1 || c.Listen.Port > 65535 {
+		return fmt.Errorf("listen.port: %d out of range (1-65535)", c.Listen.Port)
+	}
+
+	switch c.Audit.Destination {
+	case AuditDestinationStdout:
+		// OK.
+	case AuditDestinationFile:
+		if c.Audit.File == "" {
+			return fmt.Errorf("audit.destination=%q requires audit.file", c.Audit.Destination)
+		}
+		if c.Audit.MaxSizeMB < 0 {
+			return fmt.Errorf("audit.max_size_mb: cannot be negative")
+		}
+		if c.Audit.MaxFiles < 0 {
+			return fmt.Errorf("audit.max_files: cannot be negative")
+		}
+	default:
+		return fmt.Errorf("audit.destination: %q not one of %q|%q",
+			c.Audit.Destination, AuditDestinationStdout, AuditDestinationFile)
+	}
+
+	if dt := time.Duration(c.Serve.DrainTimeout); dt <= 0 {
+		return fmt.Errorf("serve.drain_timeout: %v must be positive", dt)
+	} else if dt > MaxDrainTimeout {
+		return fmt.Errorf("serve.drain_timeout: %v exceeds sanity cap of %v", dt, MaxDrainTimeout)
+	}
+
+	if c.Upstream.ProxyURL != "" {
+		u, err := url.Parse(c.Upstream.ProxyURL)
+		if err != nil {
+			return fmt.Errorf("upstream.proxy_url: %w", err)
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return fmt.Errorf("upstream.proxy_url: scheme must be http|https, got %q", u.Scheme)
+		}
+	}
+
+	if (c.CA.CertPath == "") != (c.CA.KeyPath == "") {
+		return fmt.Errorf("ca.cert_path and ca.key_path must both be set or both empty")
+	}
+
+	// PRD §5.1.1a: lambda_loopback_only is opt-in *inside* Lambda only.
+	if c.LambdaLoopbackOnly && !IsLambda() {
+		return fmt.Errorf("lambda_loopback_only=true but AWS_LAMBDA_FUNCTION_NAME is not set")
+	}
+
+	return nil
+}
+
+// applyDefaults fills zero-valued fields with their locked defaults.
+// Mutates c. Idempotent.
+func (c *Config) applyDefaults() error {
+	if c.Listen.Port == 0 {
+		c.Listen.Port = DefaultPort
+	}
+	if c.Audit.Destination == "" {
+		c.Audit.Destination = AuditDestinationStdout
+	}
+	if c.Metadata.ProxyID == "" {
+		host, err := os.Hostname()
+		if err != nil {
+			return fmt.Errorf("default proxy_id from hostname: %w", err)
+		}
+		c.Metadata.ProxyID = host
+	}
+	if time.Duration(c.Serve.DrainTimeout) == 0 {
+		if IsLambda() {
+			c.Serve.DrainTimeout = Duration(LambdaDrainTimeout)
+		} else {
+			c.Serve.DrainTimeout = Duration(DefaultDrainTimeout)
+		}
+	}
+	return nil
 }

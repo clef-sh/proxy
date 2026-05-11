@@ -72,13 +72,13 @@ func TestRunUnknownSubcommand(t *testing.T) {
 	}
 }
 
-func TestRunServeStub(t *testing.T) {
+func TestRunServeMissingConfig(t *testing.T) {
 	code, _, errOut := runCmd(t, "serve")
-	if code != exitGeneric {
-		t.Errorf("exit = %d, want %d", code, exitGeneric)
+	if code != exitInvalidConfig {
+		t.Errorf("exit = %d, want %d", code, exitInvalidConfig)
 	}
-	if !strings.Contains(errOut, "not yet implemented") {
-		t.Errorf("stderr = %q, want stub marker", errOut)
+	if !strings.Contains(errOut, "--config") {
+		t.Errorf("stderr = %q, want --config required message", errOut)
 	}
 }
 

@@ -72,13 +72,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 }
 
-func runServe(_ []string, stderr io.Writer) int {
-	// Scaffold: serve mode is not yet implemented. The agent supervisor
-	// will receive exit code 1 (generic) until Phase 1 features land.
-	fmt.Fprintln(stderr, "clef-proxy serve: not yet implemented (scaffold)")
-	return exitGeneric
-}
-
 func runCA(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "clef-proxy ca: missing subcommand (export|path|regenerate)")
