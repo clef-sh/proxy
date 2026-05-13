@@ -21,6 +21,7 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -52,13 +53,21 @@ const realm = `Basic realm="clef-proxy"`
 
 // Options bundles dependencies. Build a Handler with New.
 type Options struct {
-	Minter         *ca.Minter
-	Table          *match.Table
-	Agent          *agent.Client
-	Audit          audit.Writer    // nil ⇒ defaults to a discard writer
-	Upstream       UpstreamOptions // zero ⇒ honor env (HTTPS_PROXY, NO_PROXY)
-	WorkloadToken  string          // empty + LambdaLoopback=false ⇒ no requests will authenticate
-	LambdaLoopback bool            // disables Proxy-Authorization checking
+	Minter   *ca.Minter
+	Table    *match.Table
+	Agent    *agent.Client
+	Audit    audit.Writer    // nil ⇒ defaults to a discard writer
+	Upstream UpstreamOptions // zero ⇒ honor env (HTTPS_PROXY, NO_PROXY)
+
+	// UpstreamTLSConfig overrides the outbound transport's TLS config.
+	// PRD §5.1.2 locks system trust store for production; this is a test
+	// escape hatch so httptest.NewTLSServer self-signed certs can be
+	// trusted by clef-proxy's outbound side. Operators MUST leave this
+	// nil — corporate CAs are installed via OS mechanisms, not here.
+	UpstreamTLSConfig *tls.Config
+
+	WorkloadToken  string // empty + LambdaLoopback=false ⇒ no requests will authenticate
+	LambdaLoopback bool   // disables Proxy-Authorization checking
 	ProxyID        string
 	Logger         *slog.Logger
 }
@@ -110,6 +119,9 @@ func New(opts Options) (*Handler, error) {
 	// PRD §5.1.7: route outbound through the configured upstream proxy,
 	// honoring no_proxy bypass. Falls back to env when ProxyURL is unset.
 	gp.Tr.Proxy = upstreamProxy
+	if opts.UpstreamTLSConfig != nil {
+		gp.Tr.TLSClientConfig = opts.UpstreamTLSConfig
+	}
 
 	h := &Handler{opts: opts, proxy: gp}
 
@@ -166,12 +178,22 @@ func (h *Handler) authenticateWorkload(r *http.Request) bool {
 // handleConnect is goproxy's HandleConnectFunc. We always MITM (PRD
 // §5.1.2): present a leaf cert minted by our CA so the proxy can read
 // the inner HTTPS request and inject credentials.
+//
+// The TLS config closure captures the CONNECT-target host so we can
+// fall back to it when the workload's TLS client doesn't send SNI —
+// RFC 6066 forbids SNI for IP-literal hosts, so the fallback is real
+// production behavior, not just a test concession.
 func (h *Handler) handleConnect(host string, _ *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
+	connectHost := host
+	if h2, _, err := net.SplitHostPort(connectHost); err == nil {
+		connectHost = h2
+	}
+
 	action := &goproxy.ConnectAction{
 		Action: goproxy.ConnectMitm,
 		TLSConfig: func(_ string, _ *goproxy.ProxyCtx) (*tls.Config, error) {
 			return &tls.Config{
-				GetCertificate: h.getLeafCert,
+				GetCertificate: h.makeGetLeafCert(connectHost),
 				MinVersion:     tls.VersionTLS12,
 			}, nil
 		},
@@ -179,17 +201,20 @@ func (h *Handler) handleConnect(host string, _ *goproxy.ProxyCtx) (*goproxy.Conn
 	return action, host
 }
 
-// getLeafCert is the GetCertificate callback during the intercepted TLS
-// handshake. Returns a cert signed by our root with a SAN for the SNI
-// hostname the workload's client sent.
-func (h *Handler) getLeafCert(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if hello.ServerName == "" {
-		// Old non-SNI clients aren't supported in v1 (PRD §5.1.2 implies
-		// SNI-using clients). Returning an error here causes a TLS
-		// handshake failure, surfaced to the workload as 502-equivalent.
-		return nil, errors.New("intercept: missing SNI server_name")
+// makeGetLeafCert returns a per-connection GetCertificate callback. It
+// uses the workload's SNI when present, falling back to the CONNECT host
+// for IP-literal targets (which don't carry SNI).
+func (h *Handler) makeGetLeafCert(connectHost string) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		name := hello.ServerName
+		if name == "" {
+			name = connectHost
+		}
+		if name == "" {
+			return nil, errors.New("intercept: TLS handshake without SNI or CONNECT host")
+		}
+		return h.opts.Minter.Mint(name)
 	}
-	return h.opts.Minter.Mint(hello.ServerName)
 }
 
 // handleRequest is goproxy's DoFunc. Called once per intercepted plaintext
@@ -231,7 +256,7 @@ func (h *Handler) handleRequest(req *http.Request, ctx *goproxy.ProxyCtx) (*http
 	case match.DecisionDeny:
 		logger.Info("denied: host not in manifest", "service_header", serviceHeader)
 		state.Entry.Status = audit.StatusDenied
-		h.emit(state)
+		h.emitAndDetach(ctx, state)
 		return req, denyResponse(req)
 
 	case match.DecisionAmbiguous:
@@ -239,7 +264,7 @@ func (h *Handler) handleRequest(req *http.Request, ctx *goproxy.ProxyCtx) (*http
 			"service_header", serviceHeader,
 			"candidates", result.Candidates)
 		state.Entry.Status = audit.StatusDenied
-		h.emit(state)
+		h.emitAndDetach(ctx, state)
 		return req, ambiguousResponse(req, result.Candidates)
 
 	case match.DecisionPassthrough:
@@ -255,7 +280,7 @@ func (h *Handler) handleRequest(req *http.Request, ctx *goproxy.ProxyCtx) (*http
 
 	// Unreachable: all Decision values handled above.
 	state.Entry.Status = audit.StatusAgentError
-	h.emit(state)
+	h.emitAndDetach(ctx, state)
 	return req, internalErrResponse(req, fmt.Errorf("unknown decision: %v", result.Decision))
 }
 
@@ -269,7 +294,7 @@ func (h *Handler) injectAndForward(req *http.Request, ctx *goproxy.ProxyCtx, sta
 		err := fmt.Errorf("malformed credential handle %q", svc.Auth.Credential)
 		logger.Error("invalid credential handle in manifest", "err", err)
 		state.Entry.Status = audit.StatusAgentError
-		h.emit(state)
+		h.emitAndDetach(ctx, state)
 		return req, internalErrResponse(req, err)
 	}
 
@@ -287,7 +312,7 @@ func (h *Handler) injectAndForward(req *http.Request, ctx *goproxy.ProxyCtx, sta
 	value, err := h.opts.Agent.Secret(reqCtx, ns, key)
 	if err != nil {
 		state.Entry.Status = audit.StatusAgentError
-		h.emit(state)
+		h.emitAndDetach(ctx, state)
 		if errors.Is(err, agent.ErrSecretNotFound) {
 			logger.Error("credential not found", "namespace", ns, "key", key)
 			return req, agentErrorResponse(req, fmt.Sprintf("credential %s/%s not found", ns, key))
@@ -300,7 +325,7 @@ func (h *Handler) injectAndForward(req *http.Request, ctx *goproxy.ProxyCtx, sta
 	if err != nil {
 		logger.Error("injection failed", "err", err)
 		state.Entry.Status = audit.StatusAgentError
-		h.emit(state)
+		h.emitAndDetach(ctx, state)
 		return req, internalErrResponse(req, err)
 	}
 
@@ -357,8 +382,10 @@ func (h *Handler) handleResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *ht
 // operators have something to work with — credential values cannot leak
 // here because we hadn't reached the upstream to receive a response yet.
 func upstreamErrorResponse(req *http.Request, err error) *http.Response {
-	body := fmt.Sprintf(`{"error":"clef-proxy: upstream unreachable","detail":%q}`+"\n", err.Error())
-	return textResponse(req, http.StatusBadGateway, "application/json", body)
+	return jsonResponse(req, http.StatusBadGateway, map[string]any{
+		"error":  "clef-proxy: upstream unreachable",
+		"detail": err.Error(),
+	})
 }
 
 func (h *Handler) emit(state *auditCtxKey) {
@@ -368,6 +395,16 @@ func (h *Handler) emit(state *auditCtxKey) {
 			"err", err,
 			"request_id", state.Entry.RequestID,
 			"status", state.Entry.Status)
+	}
+}
+
+// emitAndDetach emits the entry AND clears ctx.UserData so handleResponse
+// (which fires for every response including the synthetic ones we
+// generate here) doesn't re-emit a second time for the same request.
+func (h *Handler) emitAndDetach(ctx *goproxy.ProxyCtx, state *auditCtxKey) {
+	h.emit(state)
+	if ctx != nil {
+		ctx.UserData = nil
 	}
 }
 
@@ -435,49 +472,40 @@ func parseCredentialHandle(handle string) (namespace, key string, ok bool) {
 }
 
 func denyResponse(req *http.Request) *http.Response {
-	body := fmt.Sprintf(`{"error":"host %q not in clef-proxy manifest","host":%q}`+"\n", req.Host, req.Host)
-	return textResponse(req, http.StatusForbidden, "application/json", body)
+	return jsonResponse(req, http.StatusForbidden, map[string]any{
+		"error": fmt.Sprintf("host %q not in clef-proxy manifest", req.Host),
+		"host":  req.Host,
+	})
 }
 
 func ambiguousResponse(req *http.Request, candidates []string) *http.Response {
-	body := fmt.Sprintf(`{"error":"multiple services match host %q; set %s header to one of these","candidates":%s}`+"\n",
-		req.Host, match.HeaderName, jsonStrings(candidates))
-	return textResponse(req, http.StatusBadRequest, "application/json", body)
+	return jsonResponse(req, http.StatusBadRequest, map[string]any{
+		"error": fmt.Sprintf("multiple services match host %q; set %s header to one of these",
+			req.Host, match.HeaderName),
+		"candidates": candidates,
+	})
 }
 
 func agentErrorResponse(req *http.Request, msg string) *http.Response {
-	body := fmt.Sprintf(`{"error":"clef-proxy: %s"}`+"\n", msg)
-	return textResponse(req, http.StatusBadGateway, "application/json", body)
+	return jsonResponse(req, http.StatusBadGateway, map[string]any{
+		"error": "clef-proxy: " + msg,
+	})
 }
 
 func internalErrResponse(req *http.Request, err error) *http.Response {
-	body := fmt.Sprintf(`{"error":"clef-proxy: %s"}`+"\n", err.Error())
-	return textResponse(req, http.StatusInternalServerError, "application/json", body)
+	return jsonResponse(req, http.StatusInternalServerError, map[string]any{
+		"error": "clef-proxy: " + err.Error(),
+	})
 }
 
-func textResponse(req *http.Request, status int, contentType, body string) *http.Response {
-	resp := goproxy.NewResponse(req, contentType, status, body)
-	return resp
-}
-
-// jsonStrings encodes a []string as a JSON array literal. Avoids pulling
-// encoding/json for one tiny formatting need; the strings come from
-// service.Name which is already validated against ^[A-Za-z0-9_-]+$
-// indirectly (manifest lint).
-func jsonStrings(items []string) string {
-	if len(items) == 0 {
-		return "[]"
+// jsonResponse marshals body and wraps it in a goproxy synthetic
+// response. Marshal is best-effort: if it ever fails (it shouldn't for
+// our shapes) we emit a plain-text fallback so the workload still gets
+// a structured status code.
+func jsonResponse(req *http.Request, status int, body map[string]any) *http.Response {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return goproxy.NewResponse(req, "text/plain", status, "clef-proxy: response encoding failed\n")
 	}
-	var b strings.Builder
-	b.WriteByte('[')
-	for i, s := range items {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteByte('"')
-		b.WriteString(s)
-		b.WriteByte('"')
-	}
-	b.WriteByte(']')
-	return b.String()
+	return goproxy.NewResponse(req, "application/json", status, string(b)+"\n")
 }

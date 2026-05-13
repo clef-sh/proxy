@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,6 +31,11 @@ var readyTimeout = 30 * time.Second
 // hookOnListening, when non-nil, is invoked with the bound listener
 // address once the proxy is accepting. Test-only.
 var hookOnListening func(addr string)
+
+// hookUpstreamTLSConfig overrides the outbound TLS config of the intercept
+// Handler when non-nil. Test-only; production code leaves this nil so the
+// system trust store applies per PRD §5.1.2.
+var hookUpstreamTLSConfig *tls.Config
 
 func runServe(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -167,10 +173,11 @@ func doServe(ctx context.Context, args []string, stderr io.Writer) int {
 			NoProxy:   cfg.Upstream.NoProxy,
 			ProxyAuth: cfg.Upstream.ProxyAuth,
 		},
-		WorkloadToken:  workloadToken,
-		LambdaLoopback: cfg.LambdaLoopbackOnly,
-		ProxyID:        cfg.Metadata.ProxyID,
-		Logger:         logger,
+		UpstreamTLSConfig: hookUpstreamTLSConfig,
+		WorkloadToken:     workloadToken,
+		LambdaLoopback:    cfg.LambdaLoopbackOnly,
+		ProxyID:           cfg.Metadata.ProxyID,
+		Logger:            logger,
 	})
 	if err != nil {
 		logger.Error("intercept init", "err", err)
