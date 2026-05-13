@@ -10,9 +10,10 @@ import (
 	"crypto/x509/pkix"
 	"fmt"
 	"net"
-	"strings"
 	"sync"
 	"time"
+
+	"github.com/clef-sh/proxy/internal/hostutil"
 )
 
 // leafValidity is the lifetime of a minted leaf cert. PRD §5.1.2 locks
@@ -77,7 +78,7 @@ func NewMinterWithCap(root *Root, capacity int) *Minter {
 // host may include a port (stripped) and any case (lowercased). Empty or
 // otherwise unusable hosts return an error.
 func (m *Minter) Mint(host string) (*tls.Certificate, error) {
-	host = canonicalizeHost(host)
+	host = hostutil.Canonicalize(host)
 	if host == "" {
 		return nil, fmt.Errorf("ca: empty SNI host")
 	}
@@ -122,17 +123,16 @@ func (m *Minter) Len() int {
 }
 
 // addLocked inserts a fresh entry at the front of the LRU, evicting the
-// least-recently-used entry if the cache is full.
+// least-recently-used entry if the cache is full. We just pushed, so
+// Len >= 1; if Len > cap (>= 1) then Back() is guaranteed non-nil.
 func (m *Minter) addLocked(host string, cert *tls.Certificate) {
 	entry := &cacheEntry{key: host, cert: cert, notAfter: cert.Leaf.NotAfter}
 	el := m.ll.PushFront(entry)
 	m.items[host] = el
 	if m.ll.Len() > m.cap {
 		oldest := m.ll.Back()
-		if oldest != nil {
-			m.ll.Remove(oldest)
-			delete(m.items, oldest.Value.(*cacheEntry).key)
-		}
+		m.ll.Remove(oldest)
+		delete(m.items, oldest.Value.(*cacheEntry).key)
 	}
 }
 
@@ -178,16 +178,4 @@ func (m *Minter) signLeafLocked(host string) (*tls.Certificate, error) {
 		PrivateKey:  key,
 		Leaf:        leaf,
 	}, nil
-}
-
-// canonicalizeHost strips any port, lowercases, and trims trailing dot.
-// Returns "" for unusable input. SNI servernames are typically already
-// in canonical form, but defense in depth costs nothing.
-func canonicalizeHost(host string) string {
-	host = strings.TrimSpace(host)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.TrimSuffix(host, ".")
-	return strings.ToLower(host)
 }

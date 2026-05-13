@@ -18,11 +18,11 @@
 package match
 
 import (
-	"net"
 	"sort"
 	"strings"
 
 	"github.com/clef-sh/proxy/internal/agent"
+	"github.com/clef-sh/proxy/internal/hostutil"
 )
 
 // HeaderName is the disambiguation header reserved by the proxy. Stripped
@@ -70,11 +70,11 @@ func NewTable(resp *agent.ServicesResponse) *Table {
 		return t
 	}
 	for _, s := range resp.Services {
-		host := canonicalizeHost(s.Host)
+		host := hostutil.Canonicalize(s.Host)
 		t.byHost[host] = append(t.byHost[host], s)
 	}
 	for _, h := range resp.PassthroughHosts {
-		t.passthrough[canonicalizeHost(h)] = struct{}{}
+		t.passthrough[hostutil.Canonicalize(h)] = struct{}{}
 	}
 	return t
 }
@@ -85,7 +85,7 @@ func NewTable(resp *agent.ServicesResponse) *Table {
 // host may include a port (stripped) and any case (lowercased). An empty
 // host is denied — should never happen for valid HTTP/1.1.
 func (t *Table) Match(host, serviceHeader string) Result {
-	host = canonicalizeHost(host)
+	host = hostutil.Canonicalize(host)
 	if host == "" {
 		return Result{Decision: DecisionDeny}
 	}
@@ -118,18 +118,6 @@ func (t *Table) Match(host, serviceHeader string) Result {
 		}
 		return Result{Decision: DecisionAmbiguous, Candidates: candidateNames(matches)}
 	}
-}
-
-// canonicalizeHost strips any port, lowercases, and trims trailing dot.
-// Mirrors internal/ca.canonicalizeHost — kept duplicated since the two
-// packages have no other reason to depend on each other.
-func canonicalizeHost(host string) string {
-	host = strings.TrimSpace(host)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.TrimSuffix(host, ".")
-	return strings.ToLower(host)
 }
 
 func candidateNames(matches []agent.Service) []string {

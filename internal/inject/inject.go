@@ -46,11 +46,16 @@ const (
 //     indicate a programming error or out-of-date config — the agent's
 //     manifest lint should have caught them at pack time.
 func Apply(req *http.Request, auth agent.Auth, value string) (point string, overrode bool, err error) {
+	// CRLF guard applies to every scheme: header smuggling on the two
+	// header schemes, and symmetric fail-closed on query (where
+	// url.QueryEscape would render the bytes safe anyway but relying
+	// on downstream encoding for a security property is fragile).
+	if strings.ContainsAny(value, "\r\n") {
+		return "", false, ErrUnsafeValue
+	}
+
 	switch auth.Scheme {
 	case SchemeBearer:
-		if strings.ContainsAny(value, "\r\n") {
-			return "", false, ErrUnsafeValue
-		}
 		overrode = req.Header.Get("Authorization") != ""
 		req.Header.Set("Authorization", "Bearer "+value)
 		return "header:Authorization", overrode, nil
@@ -58,9 +63,6 @@ func Apply(req *http.Request, auth agent.Auth, value string) (point string, over
 	case SchemeAPIKeyHeader:
 		if auth.Header == "" {
 			return "", false, fmt.Errorf("inject: scheme %q requires auth.header", auth.Scheme)
-		}
-		if strings.ContainsAny(value, "\r\n") {
-			return "", false, ErrUnsafeValue
 		}
 		overrode = req.Header.Get(auth.Header) != ""
 		req.Header.Set(auth.Header, value)
@@ -72,13 +74,6 @@ func Apply(req *http.Request, auth agent.Auth, value string) (point string, over
 		}
 		if req.URL == nil {
 			return "", false, fmt.Errorf("inject: request has nil URL")
-		}
-		// Query values get url.QueryEscape'd by Encode(), so CRLF would
-		// be percent-encoded and not actually injected — but failing
-		// closed here keeps the surface symmetric and avoids relying on
-		// downstream encoding behavior for security.
-		if strings.ContainsAny(value, "\r\n") {
-			return "", false, ErrUnsafeValue
 		}
 		q := req.URL.Query()
 		overrode = q.Get(auth.Query) != ""
