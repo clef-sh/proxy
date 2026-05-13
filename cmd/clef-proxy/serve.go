@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"github.com/clef-sh/proxy/internal/agent"
 	"github.com/clef-sh/proxy/internal/ca"
 	"github.com/clef-sh/proxy/internal/config"
+	"github.com/clef-sh/proxy/internal/intercept"
+	"github.com/clef-sh/proxy/internal/match"
 	"github.com/clef-sh/proxy/internal/version"
 )
 
@@ -138,14 +141,30 @@ func doServe(ctx context.Context, args []string, stderr io.Writer) int {
 		hookOnListening(actual)
 	}
 
-	// Placeholder handler — returns 501 to every request until goproxy +
-	// service-matching + injection land. CONNECT, GET, POST all funnel
-	// through the same handler for now.
-	_ = root // root and services are loaded but not yet wired into a handler
-	_ = services
+	// Workload token gates non-Lambda deployments. Per PRD §5.1.1a empty
+	// is a misconfiguration outside Lambda-loopback mode.
+	workloadToken := os.Getenv(intercept.EnvVarWorkloadToken)
+	if !cfg.LambdaLoopbackOnly && workloadToken == "" {
+		logger.Error("workload auth token missing", "env", intercept.EnvVarWorkloadToken)
+		return exitAuthMisconfig
+	}
+
+	handler, err := intercept.New(intercept.Options{
+		Minter:         ca.NewMinter(root),
+		Table:          match.NewTable(services),
+		Agent:          agentClient,
+		WorkloadToken:  workloadToken,
+		LambdaLoopback: cfg.LambdaLoopbackOnly,
+		ProxyID:        cfg.Metadata.ProxyID,
+		Logger:         logger,
+	})
+	if err != nil {
+		logger.Error("intercept init", "err", err)
+		return exitGeneric
+	}
 
 	srv := &http.Server{
-		Handler:           placeholderHandler(logger, cfg.Metadata.ProxyID),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -190,16 +209,4 @@ func resolveCAPaths(cfg *config.Config) (ca.Paths, error) {
 		return ca.Paths{}, err
 	}
 	return ca.DefaultPaths(dir), nil
-}
-
-func placeholderHandler(logger *slog.Logger, proxyID string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		logger.Info("placeholder rejecting request",
-			"proxy_id", proxyID,
-			"method", r.Method,
-			"host", r.Host,
-			"url", r.URL.String(),
-			"remote", r.RemoteAddr)
-		http.Error(w, "clef-proxy: TLS interception not yet implemented\n", http.StatusNotImplemented)
-	})
 }

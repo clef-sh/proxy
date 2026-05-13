@@ -34,9 +34,13 @@ in the `clef-sh/clef` repo for the full architecture.
 | `ca regenerate --confirm` | ✅ |
 | Internal agent client (Ready, Services, Secret) | ✅ |
 | `serve` lifecycle (config, CA, agent, listener, signal, drain) | ✅ |
-| `serve` request handling (placeholder → 501 on every request) | ⚠️ stub |
-| TLS interception, service matching, injection, audit | stub |
-| Host allowlist, upstream chaining | stub |
+| TLS interception (goproxy + CA Minter via SNI) | ✅ |
+| Workload auth (Proxy-Authorization Basic, Lambda-loopback bypass) | ✅ |
+| Service matching (locked 0/1/N selection + X-Clef-Service) | ✅ |
+| Credential injection (bearer, api_key_header, api_key_query) | ✅ |
+| Host allowlist (default-deny with passthrough_hosts) | ✅ |
+| Audit log emission (JSON-line per request) | stub |
+| Upstream proxy chaining (corporate forward proxy) | stub |
 
 ## Building
 

@@ -4,11 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -158,7 +157,7 @@ func TestServeLambdaLoopbackOutsideLambda(t *testing.T) {
 	}
 }
 
-func TestServeHappyPath(t *testing.T) {
+func TestServeLifecycle(t *testing.T) {
 	withTempCABase(t)
 
 	fa := newFakeAgent(t, agent.ServicesResponse{
@@ -173,13 +172,13 @@ func TestServeHappyPath(t *testing.T) {
 	defer fa.Close()
 	t.Setenv(agent.EnvVarURL, fa.URL)
 	t.Setenv(agent.EnvVarToken, fa.token)
+	t.Setenv("CLEF_PROXY_TOKEN", "workload-token")
 
 	addrCh := make(chan string, 1)
 	hookOnListening = func(addr string) { addrCh <- addr }
 	defer func() { hookOnListening = nil }()
 
 	path := writeServeConfig(t, `{"listen":{"port":0},"audit":{"destination":"stdout"},"metadata":{"proxy_id":"test-host"},"serve":{"drain_timeout":"1s"}}`)
-
 	ctx, cancel := context.WithCancel(context.Background())
 
 	doneCh := make(chan int, 1)
@@ -188,26 +187,13 @@ func TestServeHappyPath(t *testing.T) {
 		doneCh <- doServe(ctx, []string{"--config", path}, &stderr)
 	}()
 
-	var addr string
 	select {
-	case addr = <-addrCh:
+	case <-addrCh:
 	case <-time.After(5 * time.Second):
-		t.Fatal("listener never started")
+		t.Fatalf("listener never started; stderr=%q", stderr.String())
 	}
 
-	// Hit the placeholder handler. It should respond 501.
-	resp, err := http.Get(fmt.Sprintf("http://%s/", addr))
-	if err != nil {
-		t.Fatalf("GET placeholder: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNotImplemented {
-		t.Errorf("status = %d, want 501", resp.StatusCode)
-	}
-
-	// Tell the daemon to shut down.
 	cancel()
-
 	select {
 	case code := <-doneCh:
 		if code != exitOK {
@@ -217,12 +203,28 @@ func TestServeHappyPath(t *testing.T) {
 		t.Fatal("doServe never returned after cancel")
 	}
 
-	// Sanity: stderr should mention services fetched and the proxy_id.
 	if !strings.Contains(stderr.String(), "services fetched") {
 		t.Errorf("stderr should log services fetched; got %q", stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "test-host") {
 		t.Errorf("stderr should log proxy_id; got %q", stderr.String())
+	}
+}
+
+func TestServeMissingWorkloadToken(t *testing.T) {
+	withTempCABase(t)
+
+	fa := newFakeAgent(t, agent.ServicesResponse{SchemaVersion: 1})
+	defer fa.Close()
+	t.Setenv(agent.EnvVarURL, fa.URL)
+	t.Setenv(agent.EnvVarToken, fa.token)
+	t.Setenv("CLEF_PROXY_TOKEN", "") // workload token missing
+
+	path := writeServeConfig(t, `{"listen":{"port":0},"audit":{"destination":"stdout"},"metadata":{"proxy_id":"h"},"serve":{"drain_timeout":"1s"}}`)
+	var stderr bytes.Buffer
+	code := doServe(context.Background(), []string{"--config", path}, &stderr)
+	if code != exitAuthMisconfig {
+		t.Errorf("exit = %d, want %d (auth misconfig); stderr=%q", code, exitAuthMisconfig, stderr.String())
 	}
 }
 
@@ -240,6 +242,7 @@ func TestServeRetriesReadyThenSucceeds(t *testing.T) {
 	defer fa.Close()
 	t.Setenv(agent.EnvVarURL, fa.URL)
 	t.Setenv(agent.EnvVarToken, fa.token)
+	t.Setenv("CLEF_PROXY_TOKEN", "workload-token")
 
 	addrCh := make(chan string, 1)
 	hookOnListening = func(addr string) { addrCh <- addr }
@@ -312,22 +315,238 @@ func TestResolveCAPathsBYO(t *testing.T) {
 	}
 }
 
-// Ensure the placeholder handler emits a body so misconfigured callers
-// don't get an empty response.
-func TestPlaceholderHandlerBody(t *testing.T) {
-	rec := httptest.NewRecorder()
-	h := placeholderHandler(noopLogger(), "test-proxy")
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://api.stripe.com/v1/charges", nil))
-	if rec.Code != http.StatusNotImplemented {
-		t.Errorf("code = %d, want 501", rec.Code)
+// TestServeIntegrationBearer drives the full request flow:
+// workload (http.Client) ──HTTP_PROXY──▶ clef-proxy ──HTTP──▶ upstream.
+// Asserts the upstream sees the injected Authorization header.
+func TestServeIntegrationBearer(t *testing.T) {
+	withTempCABase(t)
+
+	// Plain-HTTP upstream — echoes the Authorization header it receives.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("AUTH=" + r.Header.Get("Authorization")))
+	}))
+	defer upstream.Close()
+	upstreamURL, _ := url.Parse(upstream.URL)
+	upstreamHost, _, _ := strings.Cut(upstreamURL.Host, ":")
+
+	fa := newFakeAgentWithSecrets(t,
+		agent.ServicesResponse{
+			SchemaVersion: 1,
+			Identity:      "test",
+			Environment:   "test",
+			Services: []agent.Service{
+				{Name: "echo", Host: upstreamHost, Auth: agent.Auth{Scheme: "bearer", Credential: "ns/SECRET"}},
+			},
+		},
+		map[string]string{"ns/SECRET": "sk-test-123"},
+	)
+	defer fa.Close()
+	t.Setenv(agent.EnvVarURL, fa.URL)
+	t.Setenv(agent.EnvVarToken, fa.token)
+	t.Setenv("CLEF_PROXY_TOKEN", "workload-token")
+
+	addrCh := make(chan string, 1)
+	hookOnListening = func(addr string) { addrCh <- addr }
+	defer func() { hookOnListening = nil }()
+
+	cfgPath := writeServeConfig(t, `{"listen":{"port":0},"audit":{"destination":"stdout"},"metadata":{"proxy_id":"int"},"serve":{"drain_timeout":"500ms"}}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stderr bytes.Buffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- doServe(ctx, []string{"--config", cfgPath}, &stderr)
+	}()
+
+	var proxyAddr string
+	select {
+	case proxyAddr = <-addrCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("listener never started; stderr=%q", stderr.String())
 	}
-	if !strings.Contains(rec.Body.String(), "not yet implemented") {
-		t.Errorf("body = %q, want stub marker", rec.Body.String())
+
+	// Build a workload-style http.Client that routes through clef-proxy.
+	proxyURL, _ := url.Parse("http://_:workload-token@" + proxyAddr)
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   3 * time.Second,
+	}
+
+	resp, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatalf("workload GET: %v; stderr=%q", err, stderr.String())
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	want := "AUTH=Bearer sk-test-123"
+	if string(body) != want {
+		t.Errorf("upstream saw body=%q, want %q (proxy_id log:\n%s)", body, want, stderr.String())
+	}
+
+	cancel()
+	select {
+	case code := <-doneCh:
+		if code != exitOK {
+			t.Errorf("exit = %d, stderr=%q", code, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("doServe never returned")
 	}
 }
 
-// noopLogger returns a logger that discards its output. Used by handler
-// tests that don't care about log assertions.
-func noopLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
+// TestServeIntegrationDeny: workload tries to reach a host not in the
+// manifest, gets 403 with the host surfaced.
+func TestServeIntegrationDeny(t *testing.T) {
+	withTempCABase(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("upstream should not be reached on denied host")
+	}))
+	defer upstream.Close()
+
+	fa := newFakeAgentWithSecrets(t,
+		agent.ServicesResponse{SchemaVersion: 1, Services: []agent.Service{}, PassthroughHosts: []string{}},
+		nil,
+	)
+	defer fa.Close()
+	t.Setenv(agent.EnvVarURL, fa.URL)
+	t.Setenv(agent.EnvVarToken, fa.token)
+	t.Setenv("CLEF_PROXY_TOKEN", "workload-token")
+
+	addrCh := make(chan string, 1)
+	hookOnListening = func(addr string) { addrCh <- addr }
+	defer func() { hookOnListening = nil }()
+
+	cfgPath := writeServeConfig(t, `{"listen":{"port":0},"audit":{"destination":"stdout"},"metadata":{"proxy_id":"int"},"serve":{"drain_timeout":"500ms"}}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go doServe(ctx, []string{"--config", cfgPath}, io.Discard)
+
+	var proxyAddr string
+	select {
+	case proxyAddr = <-addrCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener never started")
+	}
+
+	proxyURL, _ := url.Parse("http://_:workload-token@" + proxyAddr)
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   3 * time.Second,
+	}
+
+	resp, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatalf("workload GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		body, _ := io.ReadAll(resp.Body)
+		t.Errorf("status = %d body=%q, want 403", resp.StatusCode, body)
+	}
+}
+
+// TestServeIntegrationMissingAuth: workload omits Proxy-Authorization,
+// expects 407 with the Proxy-Authenticate header.
+func TestServeIntegrationMissingAuth(t *testing.T) {
+	withTempCABase(t)
+
+	fa := newFakeAgentWithSecrets(t,
+		agent.ServicesResponse{SchemaVersion: 1},
+		nil,
+	)
+	defer fa.Close()
+	t.Setenv(agent.EnvVarURL, fa.URL)
+	t.Setenv(agent.EnvVarToken, fa.token)
+	t.Setenv("CLEF_PROXY_TOKEN", "workload-token")
+
+	addrCh := make(chan string, 1)
+	hookOnListening = func(addr string) { addrCh <- addr }
+	defer func() { hookOnListening = nil }()
+
+	cfgPath := writeServeConfig(t, `{"listen":{"port":0},"audit":{"destination":"stdout"},"metadata":{"proxy_id":"int"},"serve":{"drain_timeout":"500ms"}}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go doServe(ctx, []string{"--config", cfgPath}, io.Discard)
+
+	var proxyAddr string
+	select {
+	case proxyAddr = <-addrCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener never started")
+	}
+
+	// Use Proxy URL without userinfo so the client omits Proxy-Authorization.
+	proxyURL, _ := url.Parse("http://" + proxyAddr)
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   3 * time.Second,
+	}
+
+	resp, err := client.Get("http://example.test/")
+	if err != nil {
+		t.Fatalf("workload GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Errorf("status = %d, want 407", resp.StatusCode)
+	}
+	if !strings.Contains(resp.Header.Get("Proxy-Authenticate"), "clef-proxy") {
+		t.Errorf("Proxy-Authenticate = %q, want clef-proxy realm", resp.Header.Get("Proxy-Authenticate"))
+	}
+}
+
+// newFakeAgentWithSecrets extends newFakeAgent to also serve
+// /v1/secrets/:ns/:key for the integration tests.
+func newFakeAgentWithSecrets(t *testing.T, services agent.ServicesResponse, secrets map[string]string) *fakeAgent {
+	t.Helper()
+	fa := &fakeAgent{
+		token:        "test-token",
+		servicesBody: services,
+	}
+	fa.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/ready":
+			fa.readyMu.Lock()
+			fa.readyCount++
+			ready := fa.readyCount > fa.readyAfter
+			fa.readyMu.Unlock()
+			if !ready {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+
+		case r.URL.Path == "/v1/services":
+			if got := r.Header.Get("Authorization"); got != "Bearer "+fa.token {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(fa.servicesBody)
+
+		case strings.HasPrefix(r.URL.Path, "/v1/secrets/"):
+			if got := r.Header.Get("Authorization"); got != "Bearer "+fa.token {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/secrets/"), "/")
+			if len(parts) != 2 {
+				http.Error(w, `{"error":"bad path"}`, http.StatusBadRequest)
+				return
+			}
+			key := parts[0] + "/" + parts[1]
+			if val, ok := secrets[key]; ok {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(val)
+				return
+			}
+			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return fa
 }
