@@ -159,8 +159,8 @@ a publisher of each scoped package on npmjs.com. Steps:
        `publish-npm`)
 3. After all five packages are configured, cut a tag:
    ```bash
-   git tag -s v0.1.0 -m "v0.1.0"
-   git push origin v0.1.0
+   git tag -s v0.0.1 -m "v0.0.1"
+   git push origin v0.0.1
    ```
    Release workflow takes it from there.
 
@@ -171,15 +171,22 @@ a publisher of each scoped package on npmjs.com. Steps:
 make test && make test-race && make build-all
 
 # Tag and push (signed).
-git tag -s v0.1.0 -m "v0.1.0"
-git push origin v0.1.0
+git tag -s v0.0.1 -m "v0.0.1"
+git push origin v0.0.1
 
 # Watch the workflow.
 gh run watch
 ```
 
+`v0.0.x` is the pre-confirmation cadence: every release is a candidate
+that may break or be yanked while the agent team runs end-to-end smoke
+tests against a real workload. Once the headline pitch is confirmed in
+the wild, the next release is `v0.1.0` and the cadence stabilizes.
+
 The `@clef-sh/agent` package's `optionalDependencies` should pin the
-proxy versions it's compatible with (e.g. `"^0.1.0"`).
+proxy versions it's compatible with. During `v0.0.x` use an exact pin
+(`"0.0.1"`) since 0.0.x minor bumps may be breaking. Switch to a
+caret range once stable (`"^0.1.0"`).
 
 ## License
 
