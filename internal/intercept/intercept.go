@@ -201,6 +201,12 @@ func (h *Handler) handleConnect(host string, _ *goproxy.ProxyCtx) (*goproxy.Conn
 			return &tls.Config{
 				GetCertificate: h.makeGetLeafCert(connectHost),
 				MinVersion:     tls.VersionTLS12,
+				// Pin ALPN to HTTP/1.1. Phase 1 is HTTP/1.1-only (PRD
+				// §5.1 + §5.1.16); without this, a workload's TLS
+				// client could negotiate h2 and goproxy's
+				// HTTP/1.1-only inner parser would explode. Phase 2
+				// adds h2 alongside http/1.1.
+				NextProtos: []string{"http/1.1"},
 			}, nil
 		},
 	}

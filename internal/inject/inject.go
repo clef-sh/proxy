@@ -10,11 +10,19 @@
 package inject
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/clef-sh/proxy/internal/agent"
 )
+
+// ErrUnsafeValue is returned by Apply when the credential value contains
+// CR or LF, which could smuggle additional headers into the upstream
+// request. Operators see a generic agent_error in the audit so the
+// credential value isn't leaked in error text.
+var ErrUnsafeValue = errors.New("inject: credential value contains CR or LF (header injection guard)")
 
 // Auth scheme wire values, matching the strings the agent emits over
 // /v1/services. Kept here (not in package agent) because injection is
@@ -40,6 +48,9 @@ const (
 func Apply(req *http.Request, auth agent.Auth, value string) (point string, overrode bool, err error) {
 	switch auth.Scheme {
 	case SchemeBearer:
+		if strings.ContainsAny(value, "\r\n") {
+			return "", false, ErrUnsafeValue
+		}
 		overrode = req.Header.Get("Authorization") != ""
 		req.Header.Set("Authorization", "Bearer "+value)
 		return "header:Authorization", overrode, nil
@@ -47,6 +58,9 @@ func Apply(req *http.Request, auth agent.Auth, value string) (point string, over
 	case SchemeAPIKeyHeader:
 		if auth.Header == "" {
 			return "", false, fmt.Errorf("inject: scheme %q requires auth.header", auth.Scheme)
+		}
+		if strings.ContainsAny(value, "\r\n") {
+			return "", false, ErrUnsafeValue
 		}
 		overrode = req.Header.Get(auth.Header) != ""
 		req.Header.Set(auth.Header, value)
@@ -58,6 +72,13 @@ func Apply(req *http.Request, auth agent.Auth, value string) (point string, over
 		}
 		if req.URL == nil {
 			return "", false, fmt.Errorf("inject: request has nil URL")
+		}
+		// Query values get url.QueryEscape'd by Encode(), so CRLF would
+		// be percent-encoded and not actually injected — but failing
+		// closed here keeps the surface symmetric and avoids relying on
+		// downstream encoding behavior for security.
+		if strings.ContainsAny(value, "\r\n") {
+			return "", false, ErrUnsafeValue
 		}
 		q := req.URL.Query()
 		overrode = q.Get(auth.Query) != ""

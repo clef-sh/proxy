@@ -1,6 +1,7 @@
 package inject
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -140,6 +141,39 @@ func TestApplyUnsupportedScheme(t *testing.T) {
 	_, _, err := Apply(req, agent.Auth{Scheme: "basic"}, "v")
 	if err == nil || !strings.Contains(err.Error(), "unsupported scheme") {
 		t.Errorf("err = %v, want unsupported-scheme message", err)
+	}
+}
+
+func TestApplyRejectsCRLFInValue(t *testing.T) {
+	// Header smuggling guard. Any CR or LF in the credential value
+	// refuses the injection across all schemes — fail closed.
+	cases := map[string]struct {
+		auth agent.Auth
+	}{
+		"bearer":         {agent.Auth{Scheme: SchemeBearer}},
+		"api_key_header": {agent.Auth{Scheme: SchemeAPIKeyHeader, Header: "X-API-Key"}},
+		"api_key_query":  {agent.Auth{Scheme: SchemeAPIKeyQuery, Query: "k"}},
+	}
+	values := []string{
+		"safe\r\ninjected: header",
+		"safe\rinjected: header",
+		"safe\ninjected: header",
+		"\nbleed",
+	}
+	for name, tc := range cases {
+		for _, v := range values {
+			t.Run(name+"/"+strings.ReplaceAll(strings.ReplaceAll(v, "\r", "\\r"), "\n", "\\n"), func(t *testing.T) {
+				req := newReq(t, "https://example.com/")
+				_, _, err := Apply(req, tc.auth, v)
+				if !errors.Is(err, ErrUnsafeValue) {
+					t.Errorf("err = %v, want ErrUnsafeValue", err)
+				}
+				// Ensure no partial mutation leaked through.
+				if got := req.Header.Get("Authorization"); got != "" {
+					t.Errorf("Authorization mutated despite rejection: %q", got)
+				}
+			})
+		}
 	}
 }
 
