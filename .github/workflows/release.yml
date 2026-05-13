@@ -141,11 +141,21 @@ jobs:
       - uses: actions/checkout@v6
 
       # Node 24 (Active LTS) ships with npm 11.x, which supports
-      # trusted-publisher OIDC auth.
+      # trusted-publisher OIDC auth — but the bundled 11.x can be one
+      # of the earlier patch releases where the OIDC publish path
+      # returns a misleading 404 from the registry PUT. Upgrading
+      # 11.x→11.latest is a within-major bump and safe (the known
+      # corrupt-module-tree issue is only the 10→11 jump on Node 22).
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           registry-url: "https://registry.npmjs.org"
+
+      - name: Ensure latest npm 11.x for trusted-publisher OIDC
+        run: |
+          echo "Bundled npm: $(npm --version)"
+          npm install -g npm@latest
+          echo "Using npm:   $(npm --version)"
 
       - name: Download release binary
         env:
