@@ -24,23 +24,29 @@ in the `clef-sh/clef` repo for the full architecture.
 
 ## Status
 
-**Phase 1 — research preview.** Implementation is in progress.
+**Phase 1 — research preview.** All locked Phase 1 deliverables (PRD
+§5.1) ship.
 
 | Surface | Status |
 | ---- | ---- |
-| `--version`, `--help` | ✅ |
-| `ca path` | ✅ |
+| `--version`, `--help`, `ca path` | ✅ |
 | `ca export --format pem\|der\|der-base64 [--out <path>]` | ✅ |
 | `ca regenerate --confirm` | ✅ |
 | Internal agent client (Ready, Services, Secret) | ✅ |
 | `serve` lifecycle (config, CA, agent, listener, signal, drain) | ✅ |
-| TLS interception (goproxy + CA Minter via SNI) | ✅ |
+| TLS interception (goproxy + CA Minter via SNI, IP-literal fallback) | ✅ |
 | Workload auth (Proxy-Authorization Basic, Lambda-loopback bypass) | ✅ |
 | Service matching (locked 0/1/N selection + X-Clef-Service) | ✅ |
 | Credential injection (bearer, api_key_header, api_key_query) | ✅ |
 | Host allowlist (default-deny with passthrough_hosts) | ✅ |
 | Audit log emission (stdout or rotating file, JSON-line schema_version=1) | ✅ |
 | Upstream proxy chaining (corporate forward proxy, NoProxy, Basic auth) | ✅ |
+| Lambda env auto-detection (drain default + `--lambda-loopback-only`) | ✅ |
+
+Phase 2 (HTTP/2, WebSocket/SSE, wildcard hosts, multi-primitive
+templates including `basic` auth, audit webhook, per-agent identity
+via `Proxy-Authorization` username) is tracked in PRD §5.2 and not
+in this repo yet.
 
 ## Building
 
@@ -118,10 +124,62 @@ Each ships a single platform binary. npm resolves the right one via
 `os` and `cpu` fields. The `@clef-sh/agent` package lists them all as
 `optionalDependencies`; npm picks one at install time.
 
-Publishing on tag is automated via `.github/workflows/release.yml`,
-using OIDC trusted publishers (no npm tokens). Each scoped package
-must have this repo+workflow configured as a trusted publisher on
-npmjs.com — that's a one-time per-package setup outside CI.
+## Releasing
+
+Releases are tag-driven and tokenless — pushing a `v*` tag triggers
+`.github/workflows/release.yml`, which:
+
+1. Runs unit tests.
+2. Creates a GitHub Release with auto-generated notes.
+3. Cross-compiles all 5 platforms (single Linux runner pool; pure Go,
+   no per-target toolchain) and uploads each binary + `.sha256` as
+   release assets.
+4. Per platform on the matching OS runner: downloads the binary,
+   verifies checksum, smoke-tests `--version`, stamps the version
+   into `platforms/proxy-*/package.json`, and runs
+   `npm publish --provenance --access public` via npm trusted-
+   publisher OIDC (no `NPM_TOKEN` secret).
+
+### One-time npm setup (per package)
+
+OIDC trusted publishing requires registering this repo + workflow as
+a publisher of each scoped package on npmjs.com. Steps:
+
+1. Sign in to npmjs.com with an account that has publish rights on
+   the `@clef-sh` org.
+2. For each of the five `@clef-sh/proxy-{platform}-{arch}` packages:
+   - Open the package's **Settings → Trusted Publishers**. If the
+     package doesn't exist yet, npm creates it on first publish; you
+     can pre-register the trusted publisher rule before the package
+     is created.
+   - Add a GitHub Actions trusted publisher with:
+     - **Repository:** `clef-sh/proxy`
+     - **Workflow filename:** `release.yml`
+     - **Environment name:** `prod` (matches `environment: prod` in
+       `publish-npm`)
+3. After all five packages are configured, cut a tag:
+   ```bash
+   git tag -s v0.1.0 -m "v0.1.0"
+   git push origin v0.1.0
+   ```
+   Release workflow takes it from there.
+
+### Cutting a release
+
+```bash
+# Verify everything green before tagging.
+make test && make test-race && make build-all
+
+# Tag and push (signed).
+git tag -s v0.1.0 -m "v0.1.0"
+git push origin v0.1.0
+
+# Watch the workflow.
+gh run watch
+```
+
+The `@clef-sh/agent` package's `optionalDependencies` should pin the
+proxy versions it's compatible with (e.g. `"^0.1.0"`).
 
 ## License
 
