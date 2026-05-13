@@ -137,10 +137,14 @@ done
 
 echo
 echo "==> Dry-running publish for all 5 packages..."
+# --no-provenance overrides publishConfig.provenance:true. Provenance
+# attestation requires OIDC (which is what the release workflow uses).
+# This local first-publish has no OIDC; the workflow re-enables
+# provenance for every subsequent release.
 for p in "${PLATFORMS[@]}"; do
   echo
   echo "  -- @clef-sh/proxy-${p}"
-  (cd "platforms/proxy-${p}" && npm publish --access public --dry-run)
+  (cd "platforms/proxy-${p}" && npm publish --access public --no-provenance --dry-run)
 done
 
 echo
@@ -161,7 +165,7 @@ echo "==> Publishing all 5 packages..."
 for p in "${PLATFORMS[@]}"; do
   echo
   echo "  -- @clef-sh/proxy-${p}"
-  (cd "platforms/proxy-${p}" && npm publish --access public)
+  (cd "platforms/proxy-${p}" && npm publish --access public --no-provenance)
 done
 
 # ---- summary + next steps ------------------------------------------
