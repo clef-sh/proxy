@@ -36,6 +36,7 @@ import (
 	"github.com/clef-sh/proxy/internal/ca"
 	"github.com/clef-sh/proxy/internal/inject"
 	"github.com/clef-sh/proxy/internal/match"
+	"github.com/clef-sh/proxy/internal/netguard"
 	"github.com/elazarl/goproxy"
 )
 
@@ -119,6 +120,11 @@ func New(opts Options) (*Handler, error) {
 	// PRD §5.1.7: route outbound through the configured upstream proxy,
 	// honoring no_proxy bypass. Falls back to env when ProxyURL is unset.
 	gp.Tr.Proxy = upstreamProxy
+	// Unconditionally block dialing cloud-metadata endpoints to prevent
+	// a prompt-injected workload from chaining through us to exfiltrate
+	// IAM-role credentials. See internal/netguard for the rationale and
+	// the always-blocked set.
+	gp.Tr.DialContext = netguard.SafeDialContext(nil)
 	if opts.UpstreamTLSConfig != nil {
 		gp.Tr.TLSClientConfig = opts.UpstreamTLSConfig
 	}
