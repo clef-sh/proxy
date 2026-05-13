@@ -158,10 +158,15 @@ func doServe(ctx context.Context, args []string, stderr io.Writer) int {
 	defer func() { _ = auditWriter.Close() }()
 
 	handler, err := intercept.New(intercept.Options{
-		Minter:         ca.NewMinter(root),
-		Table:          match.NewTable(services),
-		Agent:          agentClient,
-		Audit:          auditWriter,
+		Minter: ca.NewMinter(root),
+		Table:  match.NewTable(services),
+		Agent:  agentClient,
+		Audit:  auditWriter,
+		Upstream: intercept.UpstreamOptions{
+			ProxyURL:  cfg.Upstream.ProxyURL,
+			NoProxy:   cfg.Upstream.NoProxy,
+			ProxyAuth: cfg.Upstream.ProxyAuth,
+		},
 		WorkloadToken:  workloadToken,
 		LambdaLoopback: cfg.LambdaLoopbackOnly,
 		ProxyID:        cfg.Metadata.ProxyID,

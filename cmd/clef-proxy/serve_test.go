@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -312,6 +314,184 @@ func TestResolveCAPathsBYO(t *testing.T) {
 	}
 	if paths.CertPath != "/custom/ca.crt" || paths.KeyPath != "/custom/ca.key" {
 		t.Errorf("paths = %+v, want BYO override", paths)
+	}
+}
+
+// TestServeIntegrationUpstreamProxy drives:
+//
+//	workload → clef-proxy → fake corporate proxy → real upstream
+//
+// We can't target a loopback URL directly — httpproxy.Config auto-bypasses
+// loopback (production-correct behavior). Instead, the manifest names a
+// non-loopback hostname ("forwarded.test"), the workload GETs that URL,
+// and the fake corp proxy maps that hostname to the real httptest
+// upstream via a custom DialContext. This forces gp.Tr to route through
+// the corp proxy.
+func TestServeIntegrationUpstreamProxy(t *testing.T) {
+	withTempCABase(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("AUTH=" + r.Header.Get("Authorization")))
+	}))
+	defer upstream.Close()
+	upstreamURL, _ := url.Parse(upstream.URL)
+
+	// Custom dialer used by the corp proxy: rewrites "forwarded.test:80"
+	// → real upstream's host:port.
+	corpDialer := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if strings.HasPrefix(addr, "forwarded.test:") {
+				addr = upstreamURL.Host
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}
+	corpClient := &http.Client{Transport: corpDialer}
+
+	var corpHits int32
+	corp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "CONNECT" {
+			http.Error(w, "CONNECT not handled in this test", http.StatusMethodNotAllowed)
+			return
+		}
+		atomic.AddInt32(&corpHits, 1)
+		out, err := http.NewRequest(r.Method, r.URL.String(), r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for k, v := range r.Header {
+			if strings.HasPrefix(k, "Proxy-") {
+				continue
+			}
+			out.Header[k] = v
+		}
+		resp, err := corpClient.Do(out)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, v := range resp.Header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer corp.Close()
+
+	fa := newFakeAgentWithSecrets(t,
+		agent.ServicesResponse{
+			SchemaVersion: 1,
+			Services: []agent.Service{
+				{Name: "echo", Host: "forwarded.test", Auth: agent.Auth{Scheme: "bearer", Credential: "ns/SECRET"}},
+			},
+		},
+		map[string]string{"ns/SECRET": "sk-upstream"},
+	)
+	defer fa.Close()
+	t.Setenv(agent.EnvVarURL, fa.URL)
+	t.Setenv(agent.EnvVarToken, fa.token)
+	t.Setenv("CLEF_PROXY_TOKEN", "workload-token")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("HTTP_PROXY", "")
+
+	addrCh := make(chan string, 1)
+	hookOnListening = func(addr string) { addrCh <- addr }
+	defer func() { hookOnListening = nil }()
+
+	cfgBody := `{"listen":{"port":0},"audit":{"destination":"stdout"},"metadata":{"proxy_id":"chain"},"serve":{"drain_timeout":"500ms"},"upstream":{"proxy_url":"` + corp.URL + `"}}`
+	cfgPath := writeServeConfig(t, cfgBody)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stderr bytes.Buffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- doServe(ctx, []string{"--config", cfgPath}, &stderr)
+	}()
+
+	var proxyAddr string
+	select {
+	case proxyAddr = <-addrCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("listener never started; stderr=%q", stderr.String())
+	}
+
+	proxyURL, _ := url.Parse("http://_:workload-token@" + proxyAddr)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 3 * time.Second}
+	resp, err := client.Get("http://forwarded.test/")
+	if err != nil {
+		t.Fatalf("workload GET: %v; stderr=%q", err, stderr.String())
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if string(body) != "AUTH=Bearer sk-upstream" {
+		t.Errorf("upstream body = %q, want injected bearer", body)
+	}
+	if got := atomic.LoadInt32(&corpHits); got < 1 {
+		t.Errorf("corp proxy hits = %d, want >=1 (proves outbound went through it)", got)
+	}
+}
+
+// TestServeIntegrationUpstreamUnreachable: PRD §5.1.7 — if the upstream
+// proxy is configured and unreachable, clef-proxy MUST return 502, never
+// fall back to direct.
+//
+// Same loopback-bypass workaround: use a non-loopback target hostname so
+// gp.Tr actually attempts the (broken) upstream proxy instead of going
+// direct.
+func TestServeIntegrationUpstreamUnreachable(t *testing.T) {
+	withTempCABase(t)
+
+	fa := newFakeAgentWithSecrets(t,
+		agent.ServicesResponse{
+			SchemaVersion: 1,
+			Services: []agent.Service{
+				{Name: "echo", Host: "forwarded.test", Auth: agent.Auth{Scheme: "bearer", Credential: "ns/SECRET"}},
+			},
+		},
+		map[string]string{"ns/SECRET": "sk-unreach"},
+	)
+	defer fa.Close()
+	t.Setenv(agent.EnvVarURL, fa.URL)
+	t.Setenv(agent.EnvVarToken, fa.token)
+	t.Setenv("CLEF_PROXY_TOKEN", "workload-token")
+
+	addrCh := make(chan string, 1)
+	hookOnListening = func(addr string) { addrCh <- addr }
+	defer func() { hookOnListening = nil }()
+
+	// Port 1 is a privileged port nothing's listening on locally.
+	cfgBody := `{"listen":{"port":0},"audit":{"destination":"stdout"},"metadata":{"proxy_id":"chain"},"serve":{"drain_timeout":"500ms"},"upstream":{"proxy_url":"http://127.0.0.1:1"}}`
+	cfgPath := writeServeConfig(t, cfgBody)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stderr bytes.Buffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- doServe(ctx, []string{"--config", cfgPath}, &stderr)
+	}()
+
+	var proxyAddr string
+	select {
+	case proxyAddr = <-addrCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("listener never started; stderr=%q", stderr.String())
+	}
+
+	proxyURL, _ := url.Parse("http://_:workload-token@" + proxyAddr)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 3 * time.Second}
+	resp, err := client.Get("http://forwarded.test/")
+	if err != nil {
+		t.Fatalf("workload GET: %v", err)
+	}
+	defer resp.Body.Close()
+	// PRD §5.1.7: 502 Bad Gateway, never a fallback to direct.
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502 (upstream proxy down, no fallback to direct)", resp.StatusCode)
 	}
 }
 

@@ -40,7 +40,7 @@ in the `clef-sh/clef` repo for the full architecture.
 | Credential injection (bearer, api_key_header, api_key_query) | ✅ |
 | Host allowlist (default-deny with passthrough_hosts) | ✅ |
 | Audit log emission (stdout or rotating file, JSON-line schema_version=1) | ✅ |
-| Upstream proxy chaining (corporate forward proxy) | stub |
+| Upstream proxy chaining (corporate forward proxy, NoProxy, Basic auth) | ✅ |
 
 ## Building
 

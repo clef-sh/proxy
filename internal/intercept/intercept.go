@@ -55,9 +55,10 @@ type Options struct {
 	Minter         *ca.Minter
 	Table          *match.Table
 	Agent          *agent.Client
-	Audit          audit.Writer // nil ⇒ defaults to a discard writer
-	WorkloadToken  string       // empty + LambdaLoopback=false ⇒ no requests will authenticate
-	LambdaLoopback bool         // disables Proxy-Authorization checking
+	Audit          audit.Writer    // nil ⇒ defaults to a discard writer
+	Upstream       UpstreamOptions // zero ⇒ honor env (HTTPS_PROXY, NO_PROXY)
+	WorkloadToken  string          // empty + LambdaLoopback=false ⇒ no requests will authenticate
+	LambdaLoopback bool            // disables Proxy-Authorization checking
 	ProxyID        string
 	Logger         *slog.Logger
 }
@@ -99,8 +100,16 @@ func New(opts Options) (*Handler, error) {
 		opts.Audit = audit.NewIOWriter(io.Discard)
 	}
 
+	upstreamProxy, err := proxyFuncFromOptions(opts.Upstream)
+	if err != nil {
+		return nil, err
+	}
+
 	gp := goproxy.NewProxyHttpServer()
 	gp.Verbose = false
+	// PRD §5.1.7: route outbound through the configured upstream proxy,
+	// honoring no_proxy bypass. Falls back to env when ProxyURL is unset.
+	gp.Tr.Proxy = upstreamProxy
 
 	h := &Handler{opts: opts, proxy: gp}
 
@@ -319,19 +328,37 @@ func (h *Handler) handleResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *ht
 	if !ok || state == nil {
 		return resp
 	}
-	if resp != nil {
-		state.Entry.UpstreamStatus = resp.StatusCode
-	}
-	// Upstream failures (network/TLS) surface via ctx.Error and goproxy
-	// fabricates a synthetic 502. Reclassify the entry so operators see
-	// the proxy-layer root cause.
+	// Upstream failures (network/TLS, including unreachable upstream
+	// proxy per PRD §5.1.7) surface via ctx.Error. goproxy's default
+	// is 500; PRD locks 502 for these cases. Reclassify the entry and
+	// rewrite the status before the response goes back to the workload.
 	if ctx.Error != nil {
 		state.Entry.Status = audit.StatusTLSError
+		// goproxy synthesizes a 5xx response for transport errors; some
+		// paths leave resp non-nil and others nil. Either way we own the
+		// outbound response per PRD §5.1.7.
+		req := ctx.Req
+		if req == nil && resp != nil {
+			req = resp.Request
+		}
+		resp = upstreamErrorResponse(req, ctx.Error)
+		state.Entry.UpstreamStatus = resp.StatusCode
+	} else if resp != nil {
+		state.Entry.UpstreamStatus = resp.StatusCode
 	}
 	h.emit(state)
 	// Avoid double-emit if goproxy ever calls OnResponse twice.
 	ctx.UserData = nil
 	return resp
+}
+
+// upstreamErrorResponse builds the locked 502 we return when goproxy's
+// outbound roundtrip failed. The body surfaces the error string so
+// operators have something to work with — credential values cannot leak
+// here because we hadn't reached the upstream to receive a response yet.
+func upstreamErrorResponse(req *http.Request, err error) *http.Response {
+	body := fmt.Sprintf(`{"error":"clef-proxy: upstream unreachable","detail":%q}`+"\n", err.Error())
+	return textResponse(req, http.StatusBadGateway, "application/json", body)
 }
 
 func (h *Handler) emit(state *auditCtxKey) {
