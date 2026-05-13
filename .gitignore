@@ -2,3 +2,4 @@ bin/
 vendor/
 *.exe
 .DS_Store
+PROXY_PRD*
