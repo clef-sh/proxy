@@ -1,6 +1,7 @@
 package ca
 
 import (
+	"container/list"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -23,7 +24,14 @@ const leafValidity = 24 * time.Hour
 // long-running connections that began before re-mint.
 const leafRenewalMargin = 1 * time.Hour
 
+// DefaultMinterCacheSize bounds the leaf cert cache. A long-running
+// proxy on a workload with high upstream cardinality would otherwise
+// grow without bound. 1024 is what agent-vault uses and matches
+// typical per-process upstream counts for AI agents.
+const DefaultMinterCacheSize = 1024
+
 type cacheEntry struct {
+	key      string
 	cert     *tls.Certificate
 	notAfter time.Time
 }
@@ -31,19 +39,35 @@ type cacheEntry struct {
 // Minter mints (and caches) leaf TLS certificates for upstream SNI hosts,
 // signed by the proxy's root CA.
 //
-// Thread-safe. Cache lifetime is the process lifetime; entries within
-// leafRenewalMargin of expiry are re-minted on access.
+// Thread-safe. LRU-bounded; entries within leafRenewalMargin of expiry
+// are re-minted on access. Eviction order is least-recently-used.
 type Minter struct {
-	root  *Root
+	root *Root
+	cap  int
+
 	mu    sync.Mutex
-	cache map[string]cacheEntry
+	ll    *list.List               // front = most recent, back = oldest
+	items map[string]*list.Element // host → list element holding *cacheEntry
 }
 
-// NewMinter returns a Minter that signs with the given root.
+// NewMinter returns a Minter that signs with the given root. Cache size
+// defaults to DefaultMinterCacheSize.
 func NewMinter(root *Root) *Minter {
+	return NewMinterWithCap(root, DefaultMinterCacheSize)
+}
+
+// NewMinterWithCap is NewMinter with an explicit cache capacity.
+// capacity < 1 is coerced to 1 — a Minter without a cache would
+// re-mint per request.
+func NewMinterWithCap(root *Root, capacity int) *Minter {
+	if capacity < 1 {
+		capacity = 1
+	}
 	return &Minter{
 		root:  root,
-		cache: make(map[string]cacheEntry),
+		cap:   capacity,
+		ll:    list.New(),
+		items: make(map[string]*list.Element, capacity),
 	}
 }
 
@@ -61,15 +85,23 @@ func (m *Minter) Mint(host string) (*tls.Certificate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if entry, ok := m.cache[host]; ok && time.Now().Before(entry.notAfter.Add(-leafRenewalMargin)) {
-		return entry.cert, nil
+	if el, ok := m.items[host]; ok {
+		entry := el.Value.(*cacheEntry)
+		if time.Now().Before(entry.notAfter.Add(-leafRenewalMargin)) {
+			m.ll.MoveToFront(el)
+			return entry.cert, nil
+		}
+		// Expired (or near-expiry) — drop the entry and fall through to
+		// a fresh mint. The slot will be re-added below.
+		m.ll.Remove(el)
+		delete(m.items, host)
 	}
 
 	cert, err := m.signLeafLocked(host)
 	if err != nil {
 		return nil, err
 	}
-	m.cache[host] = cacheEntry{cert: cert, notAfter: cert.Leaf.NotAfter}
+	m.addLocked(host, cert)
 	return cert, nil
 }
 
@@ -78,7 +110,30 @@ func (m *Minter) Mint(host string) (*tls.Certificate, error) {
 func (m *Minter) ClearCache() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cache = make(map[string]cacheEntry)
+	m.ll = list.New()
+	m.items = make(map[string]*list.Element, m.cap)
+}
+
+// Len returns the current cache size. Useful for tests and metrics.
+func (m *Minter) Len() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ll.Len()
+}
+
+// addLocked inserts a fresh entry at the front of the LRU, evicting the
+// least-recently-used entry if the cache is full.
+func (m *Minter) addLocked(host string, cert *tls.Certificate) {
+	entry := &cacheEntry{key: host, cert: cert, notAfter: cert.Leaf.NotAfter}
+	el := m.ll.PushFront(entry)
+	m.items[host] = el
+	if m.ll.Len() > m.cap {
+		oldest := m.ll.Back()
+		if oldest != nil {
+			m.ll.Remove(oldest)
+			delete(m.items, oldest.Value.(*cacheEntry).key)
+		}
+	}
 }
 
 func (m *Minter) signLeafLocked(host string) (*tls.Certificate, error) {

@@ -132,11 +132,12 @@ func TestMintReusesUntilExpiryMargin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Force the cache entry to look like it's about to expire.
+	// Force the cache entry to look like it's about to expire by
+	// rewriting it via the LRU.
 	m.mu.Lock()
-	entry := m.cache["api.stripe.com"]
-	entry.notAfter = time.Now().Add(leafRenewalMargin / 2)
-	m.cache["api.stripe.com"] = entry
+	if el, ok := m.items["api.stripe.com"]; ok {
+		el.Value.(*cacheEntry).notAfter = time.Now().Add(leafRenewalMargin / 2)
+	}
 	m.mu.Unlock()
 
 	refreshed, err := m.Mint("api.stripe.com")
@@ -145,5 +146,105 @@ func TestMintReusesUntilExpiryMargin(t *testing.T) {
 	}
 	if cert == refreshed {
 		t.Error("expected re-mint when cache entry within renewal margin")
+	}
+}
+
+func TestMintLRUEviction(t *testing.T) {
+	const cap = 4
+	m := NewMinterWithCap(mustRoot(t), cap)
+	// Fill the cache.
+	hosts := []string{"a.test", "b.test", "c.test", "d.test"}
+	for _, h := range hosts {
+		if _, err := m.Mint(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m.Len() != cap {
+		t.Errorf("Len = %d, want %d", m.Len(), cap)
+	}
+
+	// Touch "a.test" so it becomes MRU. "b.test" is now the LRU.
+	if _, err := m.Mint("a.test"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert one over capacity → "b.test" evicted.
+	if _, err := m.Mint("e.test"); err != nil {
+		t.Fatal(err)
+	}
+	if m.Len() != cap {
+		t.Errorf("Len = %d after over-cap insert, want %d", m.Len(), cap)
+	}
+
+	m.mu.Lock()
+	_, hasA := m.items["a.test"]
+	_, hasB := m.items["b.test"]
+	_, hasE := m.items["e.test"]
+	m.mu.Unlock()
+
+	if !hasA {
+		t.Error("a.test should be retained (touched after fill)")
+	}
+	if hasB {
+		t.Error("b.test should be evicted as LRU")
+	}
+	if !hasE {
+		t.Error("e.test should be present after insert")
+	}
+}
+
+func TestNewMinterDefaultsToCapOf1024(t *testing.T) {
+	m := NewMinter(mustRoot(t))
+	if m.cap != DefaultMinterCacheSize {
+		t.Errorf("default cap = %d, want %d", m.cap, DefaultMinterCacheSize)
+	}
+}
+
+func TestNewMinterWithCapCoercesBelowOne(t *testing.T) {
+	m := NewMinterWithCap(mustRoot(t), 0)
+	if m.cap != 1 {
+		t.Errorf("cap = %d, want 1 (coerced from 0)", m.cap)
+	}
+	// Verify functional behavior with cap=1: each new host evicts.
+	if _, err := m.Mint("a.test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Mint("b.test"); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, hasA := m.items["a.test"]
+	m.mu.Unlock()
+	if hasA {
+		t.Error("a.test should be evicted when cap=1 and b.test inserted")
+	}
+}
+
+func TestMintLRUMoveToFrontOnHit(t *testing.T) {
+	const cap = 3
+	m := NewMinterWithCap(mustRoot(t), cap)
+	for _, h := range []string{"a.test", "b.test", "c.test"} {
+		if _, err := m.Mint(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// At this point: front=c, b, back=a (LRU).
+	// Touch a.test — it should jump to the front.
+	if _, err := m.Mint("a.test"); err != nil {
+		t.Fatal(err)
+	}
+	// Inserting d.test should now evict b.test, not a.test.
+	if _, err := m.Mint("d.test"); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, hasA := m.items["a.test"]
+	_, hasB := m.items["b.test"]
+	m.mu.Unlock()
+	if !hasA {
+		t.Error("a.test should be retained (touched → moved to front)")
+	}
+	if hasB {
+		t.Error("b.test should be evicted")
 	}
 }
