@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/clef-sh/proxy/internal/agent"
+	"github.com/clef-sh/proxy/internal/audit"
 	"github.com/clef-sh/proxy/internal/ca"
 	"github.com/clef-sh/proxy/internal/config"
 	"github.com/clef-sh/proxy/internal/intercept"
@@ -149,10 +150,18 @@ func doServe(ctx context.Context, args []string, stderr io.Writer) int {
 		return exitAuthMisconfig
 	}
 
+	auditWriter, err := buildAuditWriter(cfg.Audit)
+	if err != nil {
+		logger.Error("audit init", "err", err)
+		return exitInvalidConfig
+	}
+	defer func() { _ = auditWriter.Close() }()
+
 	handler, err := intercept.New(intercept.Options{
 		Minter:         ca.NewMinter(root),
 		Table:          match.NewTable(services),
 		Agent:          agentClient,
+		Audit:          auditWriter,
 		WorkloadToken:  workloadToken,
 		LambdaLoopback: cfg.LambdaLoopbackOnly,
 		ProxyID:        cfg.Metadata.ProxyID,
@@ -198,6 +207,33 @@ func doServe(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	logger.Info("clef-proxy stopped")
 	return exitOK
+}
+
+// buildAuditWriter dispatches on cfg.Destination and constructs the
+// matching audit.Writer. Validation (file required when destination is
+// "file", etc.) has already happened in config.Validate; this function
+// trusts the config struct.
+func buildAuditWriter(cfg config.AuditConfig) (audit.Writer, error) {
+	switch cfg.Destination {
+	case config.AuditDestinationFile:
+		// File destination requires non-zero size + file count. config
+		// validation lets max_size_mb=0 through (it's optional in the
+		// schema), so we apply a sensible default here rather than
+		// reject — locked PRD §5.1.10 doesn't pin a number.
+		maxSize := cfg.MaxSizeMB
+		if maxSize == 0 {
+			maxSize = 100
+		}
+		maxFiles := cfg.MaxFiles
+		if maxFiles == 0 {
+			maxFiles = 5
+		}
+		return audit.NewFileWriter(cfg.File, maxSize, maxFiles)
+	default:
+		// Stdout is the locked default; config.applyDefaults guarantees
+		// Destination is non-empty by the time we get here.
+		return audit.NewStdoutWriter(), nil
+	}
 }
 
 func resolveCAPaths(cfg *config.Config) (ca.Paths, error) {

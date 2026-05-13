@@ -315,6 +315,110 @@ func TestResolveCAPathsBYO(t *testing.T) {
 	}
 }
 
+// TestServeIntegrationAuditFile drives a full bearer-injection through
+// the proxy and verifies that the on-disk JSON audit line matches the
+// locked schema with the right fields populated.
+func TestServeIntegrationAuditFile(t *testing.T) {
+	withTempCABase(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("AUTH=" + r.Header.Get("Authorization")))
+	}))
+	defer upstream.Close()
+	upstreamURL, _ := url.Parse(upstream.URL)
+	upstreamHost, _, _ := strings.Cut(upstreamURL.Host, ":")
+
+	fa := newFakeAgentWithSecrets(t,
+		agent.ServicesResponse{
+			SchemaVersion: 1,
+			Services: []agent.Service{
+				{Name: "echo", Host: upstreamHost, Auth: agent.Auth{Scheme: "bearer", Credential: "ns/SECRET"}},
+			},
+		},
+		map[string]string{"ns/SECRET": "sk-audit"},
+	)
+	defer fa.Close()
+	t.Setenv(agent.EnvVarURL, fa.URL)
+	t.Setenv(agent.EnvVarToken, fa.token)
+	t.Setenv("CLEF_PROXY_TOKEN", "workload-token")
+
+	addrCh := make(chan string, 1)
+	hookOnListening = func(addr string) { addrCh <- addr }
+	defer func() { hookOnListening = nil }()
+
+	auditPath := filepath.Join(t.TempDir(), "audit.log")
+	cfgBody := `{"listen":{"port":0},"audit":{"destination":"file","file":"` + auditPath + `","max_size_mb":1,"max_files":1},"metadata":{"proxy_id":"auditor"},"serve":{"drain_timeout":"500ms"}}`
+	cfgPath := writeServeConfig(t, cfgBody)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stderr bytes.Buffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- doServe(ctx, []string{"--config", cfgPath}, &stderr)
+	}()
+
+	var proxyAddr string
+	select {
+	case proxyAddr = <-addrCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("listener never started; stderr=%q", stderr.String())
+	}
+
+	proxyURL, _ := url.Parse("http://_:workload-token@" + proxyAddr)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 3 * time.Second}
+	resp, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatalf("workload GET: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	cancel()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("doServe never returned")
+	}
+
+	body, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit file: %v", err)
+	}
+	lines := bytes.Split(bytes.TrimSuffix(body, []byte("\n")), []byte("\n"))
+	if len(lines) != 1 {
+		t.Fatalf("audit lines = %d, want 1; body=%s", len(lines), body)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(lines[0], &got); err != nil {
+		t.Fatalf("parse audit line: %v body=%s", err, lines[0])
+	}
+
+	checks := map[string]any{
+		"schema_version":    float64(1),
+		"status":            "injected",
+		"service":           "echo",
+		"credential_handle": "ns/SECRET",
+		"injection_point":   "header:Authorization",
+		"method":            "GET",
+		"proxy_id":          "auditor",
+		"upstream_status":   float64(200),
+	}
+	for k, want := range checks {
+		if got[k] != want {
+			t.Errorf("audit[%q] = %v, want %v", k, got[k], want)
+		}
+	}
+	// host should include the upstream port — http.Client preserves it.
+	if !strings.HasPrefix(got["host"].(string), upstreamHost) {
+		t.Errorf("audit host = %v, want %s*", got["host"], upstreamHost)
+	}
+	// Verify the value itself never appears in the log.
+	if bytes.Contains(body, []byte("sk-audit")) {
+		t.Errorf("audit log leaked the credential value!\n%s", body)
+	}
+}
+
 // TestServeIntegrationBearer drives the full request flow:
 // workload (http.Client) ──HTTP_PROXY──▶ clef-proxy ──HTTP──▶ upstream.
 // Asserts the upstream sees the injected Authorization header.

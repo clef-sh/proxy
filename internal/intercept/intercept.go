@@ -17,6 +17,7 @@ package intercept
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
@@ -24,10 +25,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/clef-sh/proxy/internal/agent"
+	"github.com/clef-sh/proxy/internal/audit"
 	"github.com/clef-sh/proxy/internal/ca"
 	"github.com/clef-sh/proxy/internal/inject"
 	"github.com/clef-sh/proxy/internal/match"
@@ -51,10 +55,19 @@ type Options struct {
 	Minter         *ca.Minter
 	Table          *match.Table
 	Agent          *agent.Client
-	WorkloadToken  string // empty + LambdaLoopback=false ⇒ no requests will authenticate
-	LambdaLoopback bool   // disables Proxy-Authorization checking
+	Audit          audit.Writer // nil ⇒ defaults to a discard writer
+	WorkloadToken  string       // empty + LambdaLoopback=false ⇒ no requests will authenticate
+	LambdaLoopback bool         // disables Proxy-Authorization checking
 	ProxyID        string
 	Logger         *slog.Logger
+}
+
+// auditCtxKey is the type used to store the in-flight audit entry on
+// ctx.UserData. Using a typed key avoids collisions with any future
+// per-request state goproxy or callers may want to attach.
+type auditCtxKey struct {
+	Entry *audit.Entry
+	Start time.Time
 }
 
 // Handler is an http.Handler that performs workload auth, then dispatches
@@ -82,6 +95,9 @@ func New(opts Options) (*Handler, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	if opts.Audit == nil {
+		opts.Audit = audit.NewIOWriter(io.Discard)
+	}
 
 	gp := goproxy.NewProxyHttpServer()
 	gp.Verbose = false
@@ -90,6 +106,7 @@ func New(opts Options) (*Handler, error) {
 
 	gp.OnRequest().HandleConnectFunc(h.handleConnect)
 	gp.OnRequest().DoFunc(h.handleRequest)
+	gp.OnResponse().DoFunc(h.handleResponse)
 
 	return h, nil
 }
@@ -171,11 +188,27 @@ func (h *Handler) getLeafCert(hello *tls.ClientHelloInfo) (*tls.Certificate, err
 // modifications, or (req, response) to short-circuit with a synthetic
 // response.
 func (h *Handler) handleRequest(req *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
+	// Per-request audit state. The entry is finalized either here
+	// (synthetic responses) or in handleResponse (forwarded requests).
+	state := &auditCtxKey{
+		Entry: h.newEntry(req),
+		Start: time.Now(),
+	}
+	if ctx != nil {
+		ctx.UserData = state
+	}
+
+	// PRD §5.1.9: X-Clef-Request-ID rides on every outbound request for
+	// upstream correlation. Even for synthetic responses we set it on the
+	// returned request — callers downstream of us still see it.
+	req.Header.Set("X-Clef-Request-ID", state.Entry.RequestID)
+
 	logger := h.opts.Logger.With(
 		"host", req.Host,
 		"method", req.Method,
 		"path", req.URL.Path,
 		"proxy_id", h.opts.ProxyID,
+		"request_id", state.Entry.RequestID,
 	)
 
 	// PRD §5.1.4: X-Clef-Service is reserved and MUST be stripped before
@@ -188,33 +221,46 @@ func (h *Handler) handleRequest(req *http.Request, ctx *goproxy.ProxyCtx) (*http
 	switch result.Decision {
 	case match.DecisionDeny:
 		logger.Info("denied: host not in manifest", "service_header", serviceHeader)
+		state.Entry.Status = audit.StatusDenied
+		h.emit(state)
 		return req, denyResponse(req)
 
 	case match.DecisionAmbiguous:
 		logger.Info("ambiguous: multiple services match",
 			"service_header", serviceHeader,
 			"candidates", result.Candidates)
+		state.Entry.Status = audit.StatusDenied
+		h.emit(state)
 		return req, ambiguousResponse(req, result.Candidates)
 
 	case match.DecisionPassthrough:
 		logger.Info("passthrough", "host", req.Host)
+		state.Entry.Status = audit.StatusPassthrough
+		// Don't emit yet — handleResponse will finalize with
+		// upstream_status and latency_ms.
 		return req, nil
 
 	case match.DecisionInject:
-		return h.injectAndForward(req, ctx, result.Service, logger)
+		return h.injectAndForward(req, ctx, state, result.Service, logger)
 	}
 
 	// Unreachable: all Decision values handled above.
+	state.Entry.Status = audit.StatusAgentError
+	h.emit(state)
 	return req, internalErrResponse(req, fmt.Errorf("unknown decision: %v", result.Decision))
 }
 
-func (h *Handler) injectAndForward(req *http.Request, ctx *goproxy.ProxyCtx, svc *agent.Service, logger *slog.Logger) (*http.Request, *http.Response) {
+func (h *Handler) injectAndForward(req *http.Request, ctx *goproxy.ProxyCtx, state *auditCtxKey, svc *agent.Service, logger *slog.Logger) (*http.Request, *http.Response) {
 	logger = logger.With("service", svc.Name, "credential", svc.Auth.Credential)
+	state.Entry.Service = svc.Name
+	state.Entry.CredentialHandle = svc.Auth.Credential
 
 	ns, key, ok := parseCredentialHandle(svc.Auth.Credential)
 	if !ok {
 		err := fmt.Errorf("malformed credential handle %q", svc.Auth.Credential)
 		logger.Error("invalid credential handle in manifest", "err", err)
+		state.Entry.Status = audit.StatusAgentError
+		h.emit(state)
 		return req, internalErrResponse(req, err)
 	}
 
@@ -231,6 +277,8 @@ func (h *Handler) injectAndForward(req *http.Request, ctx *goproxy.ProxyCtx, svc
 
 	value, err := h.opts.Agent.Secret(reqCtx, ns, key)
 	if err != nil {
+		state.Entry.Status = audit.StatusAgentError
+		h.emit(state)
 		if errors.Is(err, agent.ErrSecretNotFound) {
 			logger.Error("credential not found", "namespace", ns, "key", key)
 			return req, agentErrorResponse(req, fmt.Sprintf("credential %s/%s not found", ns, key))
@@ -242,15 +290,109 @@ func (h *Handler) injectAndForward(req *http.Request, ctx *goproxy.ProxyCtx, svc
 	point, overrode, err := inject.Apply(req, svc.Auth, value)
 	if err != nil {
 		logger.Error("injection failed", "err", err)
+		state.Entry.Status = audit.StatusAgentError
+		h.emit(state)
 		return req, internalErrResponse(req, err)
 	}
+
+	state.Entry.InjectionPoint = point
+	state.Entry.Status = audit.StatusInjected
 
 	if overrode {
 		// PRD §5.1.5: workload's pre-set value is overwritten; log info.
 		logger.Info("overwrote pre-set value at injection point", "injection_point", point)
 	}
 	logger.Info("injected", "injection_point", point)
+	// Don't emit yet — handleResponse will finalize with upstream_status.
 	return req, nil
+}
+
+// handleResponse is goproxy's OnResponse hook. Fires after the upstream
+// roundtrip for forwarded requests (Inject + Passthrough). Synthetic
+// responses (Deny/Ambiguous/AgentError) have already been emitted in
+// handleRequest, so their entries aren't attached here.
+func (h *Handler) handleResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
+	if ctx == nil {
+		return resp
+	}
+	state, ok := ctx.UserData.(*auditCtxKey)
+	if !ok || state == nil {
+		return resp
+	}
+	if resp != nil {
+		state.Entry.UpstreamStatus = resp.StatusCode
+	}
+	// Upstream failures (network/TLS) surface via ctx.Error and goproxy
+	// fabricates a synthetic 502. Reclassify the entry so operators see
+	// the proxy-layer root cause.
+	if ctx.Error != nil {
+		state.Entry.Status = audit.StatusTLSError
+	}
+	h.emit(state)
+	// Avoid double-emit if goproxy ever calls OnResponse twice.
+	ctx.UserData = nil
+	return resp
+}
+
+func (h *Handler) emit(state *auditCtxKey) {
+	state.Entry.LatencyMS = time.Since(state.Start).Milliseconds()
+	if err := h.opts.Audit.Write(*state.Entry); err != nil {
+		h.opts.Logger.Error("audit emit failed",
+			"err", err,
+			"request_id", state.Entry.RequestID,
+			"status", state.Entry.Status)
+	}
+}
+
+// newEntry builds the per-request audit entry with the fields that are
+// known at request time. Status, service, credential_handle,
+// injection_point, upstream_status, and latency_ms are filled in by the
+// decision arms.
+func (h *Handler) newEntry(req *http.Request) *audit.Entry {
+	authMode := ""
+	if h.opts.LambdaLoopback {
+		authMode = audit.AuthModeLambdaLoopback
+	}
+	return &audit.Entry{
+		SchemaVersion: audit.SchemaVersion,
+		Timestamp:     time.Now().UTC().Format(time.RFC3339Nano),
+		ProxyID:       h.opts.ProxyID,
+		RequestID:     newUUIDv4(),
+		ClientIP:      clientIPFromRemote(req.RemoteAddr),
+		Method:        req.Method,
+		Host:          req.Host,
+		Path:          req.URL.Path,
+		AuthMode:      authMode,
+	}
+}
+
+// clientIPFromRemote extracts the IP from a "host:port" RemoteAddr, or
+// returns the input unchanged if it doesn't parse (e.g. unix sockets).
+func clientIPFromRemote(remote string) string {
+	if remote == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		return host
+	}
+	return remote
+}
+
+// newUUIDv4 returns a random UUIDv4 in 8-4-4-4-12 lowercase hex format.
+// Hand-rolled to avoid pulling in a UUID dependency — the only feature
+// we need is random + the version/variant bit-stamp per RFC 4122 §4.4.
+func newUUIDv4() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand failing is fatal for everything else too; degrade
+		// to a stable but non-conforming placeholder so audit doesn't
+		// stall the request.
+		return "00000000-0000-4000-8000-000000000000"
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // parseCredentialHandle splits a "namespace/key" string. Returns false

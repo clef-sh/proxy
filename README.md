@@ -39,7 +39,7 @@ in the `clef-sh/clef` repo for the full architecture.
 | Service matching (locked 0/1/N selection + X-Clef-Service) | ✅ |
 | Credential injection (bearer, api_key_header, api_key_query) | ✅ |
 | Host allowlist (default-deny with passthrough_hosts) | ✅ |
-| Audit log emission (JSON-line per request) | stub |
+| Audit log emission (stdout or rotating file, JSON-line schema_version=1) | ✅ |
 | Upstream proxy chaining (corporate forward proxy) | stub |
 
 ## Building

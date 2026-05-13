@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/clef-sh/proxy/internal/agent"
+	"github.com/clef-sh/proxy/internal/audit"
 	"github.com/clef-sh/proxy/internal/ca"
 	"github.com/clef-sh/proxy/internal/match"
 )
@@ -53,24 +55,49 @@ func fakeAgentClient(t *testing.T, secrets map[string]string) *agent.Client {
 	return &agent.Client{BaseURL: srv.URL, Token: "tok", HTTP: srv.Client()}
 }
 
-func buildHandler(t *testing.T, services []agent.Service, passthrough []string, secrets map[string]string) *Handler {
+// capturingAudit collects emitted entries for assertion. Thread-safe.
+type capturingAudit struct {
+	mu      sync.Mutex
+	entries []audit.Entry
+}
+
+func (c *capturingAudit) Write(e audit.Entry) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = append(c.entries, e)
+	return nil
+}
+
+func (c *capturingAudit) Close() error { return nil }
+
+func (c *capturingAudit) snapshot() []audit.Entry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]audit.Entry, len(c.entries))
+	copy(out, c.entries)
+	return out
+}
+
+func buildHandler(t *testing.T, services []agent.Service, passthrough []string, secrets map[string]string) (*Handler, *capturingAudit) {
 	t.Helper()
 	tbl := match.NewTable(&agent.ServicesResponse{
 		SchemaVersion:    1,
 		Services:         services,
 		PassthroughHosts: passthrough,
 	})
+	auditW := &capturingAudit{}
 	h, err := New(Options{
 		Minter:        ca.NewMinter(mustRoot(t)),
 		Table:         tbl,
 		Agent:         fakeAgentClient(t, secrets),
+		Audit:         auditW,
 		WorkloadToken: "workload-token",
 		ProxyID:       "test-proxy",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return h
+	return h, auditW
 }
 
 // TestAuthenticateWorkload covers the Proxy-Authorization gate paths.
@@ -158,7 +185,7 @@ func TestNewRejectsMissingDeps(t *testing.T) {
 }
 
 func TestHandleRequestDeny(t *testing.T) {
-	h := buildHandler(t,
+	h, _ := buildHandler(t,
 		[]agent.Service{{Name: "stripe", Host: "api.stripe.com", Auth: agent.Auth{Scheme: "bearer", Credential: "stripe/SECRET"}}},
 		nil,
 		map[string]string{"stripe/SECRET": "sk_live"},
@@ -177,7 +204,7 @@ func TestHandleRequestDeny(t *testing.T) {
 }
 
 func TestHandleRequestPassthrough(t *testing.T) {
-	h := buildHandler(t, nil, []string{"registry.npmjs.org"}, nil)
+	h, _ := buildHandler(t, nil, []string{"registry.npmjs.org"}, nil)
 	req, _ := http.NewRequest("GET", "https://registry.npmjs.org/foo", nil)
 	req.Host = "registry.npmjs.org"
 
@@ -191,7 +218,7 @@ func TestHandleRequestPassthrough(t *testing.T) {
 }
 
 func TestHandleRequestAmbiguous(t *testing.T) {
-	h := buildHandler(t, []agent.Service{
+	h, _ := buildHandler(t, []agent.Service{
 		{Name: "github-pat", Host: "api.github.com", Auth: agent.Auth{Scheme: "bearer", Credential: "gh/PAT"}},
 		{Name: "github-app", Host: "api.github.com", Auth: agent.Auth{Scheme: "bearer", Credential: "gh/APP"}},
 	}, nil, nil)
@@ -213,7 +240,7 @@ func TestHandleRequestAmbiguous(t *testing.T) {
 }
 
 func TestHandleRequestBearerInject(t *testing.T) {
-	h := buildHandler(t,
+	h, _ := buildHandler(t,
 		[]agent.Service{{Name: "stripe", Host: "api.stripe.com", Auth: agent.Auth{Scheme: "bearer", Credential: "stripe/SECRET_KEY"}}},
 		nil,
 		map[string]string{"stripe/SECRET_KEY": "sk_live_xyz"},
@@ -232,7 +259,7 @@ func TestHandleRequestBearerInject(t *testing.T) {
 }
 
 func TestHandleRequestStripsClefHeader(t *testing.T) {
-	h := buildHandler(t,
+	h, _ := buildHandler(t,
 		[]agent.Service{
 			{Name: "a", Host: "h.test", Auth: agent.Auth{Scheme: "bearer", Credential: "ns/a"}},
 			{Name: "b", Host: "h.test", Auth: agent.Auth{Scheme: "bearer", Credential: "ns/b"}},
@@ -257,7 +284,7 @@ func TestHandleRequestStripsClefHeader(t *testing.T) {
 }
 
 func TestHandleRequestSecretNotFound(t *testing.T) {
-	h := buildHandler(t,
+	h, _ := buildHandler(t,
 		[]agent.Service{{Name: "stripe", Host: "api.stripe.com", Auth: agent.Auth{Scheme: "bearer", Credential: "stripe/MISSING"}}},
 		nil,
 		nil, // no matching secret
@@ -272,7 +299,7 @@ func TestHandleRequestSecretNotFound(t *testing.T) {
 }
 
 func TestHandleRequestMalformedCredentialHandle(t *testing.T) {
-	h := buildHandler(t,
+	h, _ := buildHandler(t,
 		[]agent.Service{{Name: "broken", Host: "h.test", Auth: agent.Auth{Scheme: "bearer", Credential: "no-slash"}}},
 		nil,
 		nil,
@@ -329,3 +356,187 @@ func readBody(t *testing.T, r *http.Response) string {
 // Silence the unused-import warning from context in case we add ctx-based
 // tests later.
 var _ = context.Background
+
+func TestAuditEmitsOnDeny(t *testing.T) {
+	h, aw := buildHandler(t,
+		[]agent.Service{{Name: "stripe", Host: "api.stripe.com", Auth: agent.Auth{Scheme: "bearer", Credential: "stripe/SECRET"}}},
+		nil, nil,
+	)
+	req, _ := http.NewRequest("GET", "https://api.evil.com/data", nil)
+	req.Host = "api.evil.com"
+	req.RemoteAddr = "10.0.0.5:54321"
+
+	_, _ = h.handleRequest(req, nil)
+
+	entries := aw.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	got := entries[0]
+	if got.SchemaVersion != 1 {
+		t.Errorf("schema_version = %d, want 1", got.SchemaVersion)
+	}
+	if got.Status != audit.StatusDenied {
+		t.Errorf("status = %q, want denied", got.Status)
+	}
+	if got.Host != "api.evil.com" {
+		t.Errorf("host = %q", got.Host)
+	}
+	if got.ClientIP != "10.0.0.5" {
+		t.Errorf("client_ip = %q, want 10.0.0.5", got.ClientIP)
+	}
+	if got.ProxyID != "test-proxy" {
+		t.Errorf("proxy_id = %q", got.ProxyID)
+	}
+	if got.RequestID == "" {
+		t.Error("request_id should be set")
+	}
+	// Credential handle / service / injection_point all empty on deny.
+	if got.Service != "" || got.CredentialHandle != "" || got.InjectionPoint != "" {
+		t.Errorf("deny should not surface service/credential/injection_point: %+v", got)
+	}
+}
+
+func TestAuditEmitsOnAmbiguous(t *testing.T) {
+	h, aw := buildHandler(t, []agent.Service{
+		{Name: "a", Host: "h.test", Auth: agent.Auth{Scheme: "bearer", Credential: "ns/a"}},
+		{Name: "b", Host: "h.test", Auth: agent.Auth{Scheme: "bearer", Credential: "ns/b"}},
+	}, nil, nil)
+	req, _ := http.NewRequest("GET", "https://h.test/", nil)
+	req.Host = "h.test"
+
+	_, _ = h.handleRequest(req, nil)
+
+	entries := aw.snapshot()
+	if len(entries) != 1 || entries[0].Status != audit.StatusDenied {
+		t.Errorf("entries = %v, want one denied entry", entries)
+	}
+}
+
+func TestAuditEmitsOnAgentError(t *testing.T) {
+	h, aw := buildHandler(t,
+		[]agent.Service{{Name: "stripe", Host: "api.stripe.com", Auth: agent.Auth{Scheme: "bearer", Credential: "stripe/MISSING"}}},
+		nil, nil, // no matching secret in fake agent
+	)
+	req, _ := http.NewRequest("GET", "https://api.stripe.com/", nil)
+	req.Host = "api.stripe.com"
+
+	_, _ = h.handleRequest(req, nil)
+
+	entries := aw.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	got := entries[0]
+	if got.Status != audit.StatusAgentError {
+		t.Errorf("status = %q, want agent_error", got.Status)
+	}
+	if got.Service != "stripe" {
+		t.Errorf("service = %q, want stripe (recorded before agent failure)", got.Service)
+	}
+	if got.CredentialHandle != "stripe/MISSING" {
+		t.Errorf("credential_handle = %q", got.CredentialHandle)
+	}
+}
+
+func TestAuditDeferredOnInject(t *testing.T) {
+	// Inject path returns nil response — entry is deferred to OnResponse.
+	// Verify that handleRequest by itself does NOT emit yet.
+	h, aw := buildHandler(t,
+		[]agent.Service{{Name: "stripe", Host: "api.stripe.com", Auth: agent.Auth{Scheme: "bearer", Credential: "stripe/SECRET_KEY"}}},
+		nil,
+		map[string]string{"stripe/SECRET_KEY": "sk_live"},
+	)
+	req, _ := http.NewRequest("GET", "https://api.stripe.com/", nil)
+	req.Host = "api.stripe.com"
+
+	_, resp := h.handleRequest(req, nil)
+	if resp != nil {
+		t.Fatalf("inject path should defer to OnResponse; got status %d", resp.StatusCode)
+	}
+	if got := len(aw.snapshot()); got != 0 {
+		t.Errorf("entries after handleRequest = %d, want 0 (deferred to OnResponse)", got)
+	}
+}
+
+func TestAuditLambdaLoopbackMode(t *testing.T) {
+	tbl := match.NewTable(nil)
+	aw := &capturingAudit{}
+	h, err := New(Options{
+		Minter:         ca.NewMinter(mustRoot(t)),
+		Table:          tbl,
+		Agent:          &agent.Client{BaseURL: "http://x", Token: "x"},
+		Audit:          aw,
+		LambdaLoopback: true,
+		ProxyID:        "lambda-host",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest("GET", "https://nowhere.test/", nil)
+	req.Host = "nowhere.test"
+	_, _ = h.handleRequest(req, nil)
+
+	entries := aw.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	if got := entries[0].AuthMode; got != audit.AuthModeLambdaLoopback {
+		t.Errorf("auth_mode = %q, want %q", got, audit.AuthModeLambdaLoopback)
+	}
+}
+
+func TestAuditRequestIDPropagatedToOutbound(t *testing.T) {
+	h, _ := buildHandler(t,
+		[]agent.Service{{Name: "stripe", Host: "api.stripe.com", Auth: agent.Auth{Scheme: "bearer", Credential: "stripe/SECRET_KEY"}}},
+		nil,
+		map[string]string{"stripe/SECRET_KEY": "sk_live"},
+	)
+	req, _ := http.NewRequest("GET", "https://api.stripe.com/", nil)
+	req.Host = "api.stripe.com"
+
+	upstreamReq, _ := h.handleRequest(req, nil)
+	got := upstreamReq.Header.Get("X-Clef-Request-ID")
+	if got == "" {
+		t.Fatal("X-Clef-Request-ID should be set on outbound request")
+	}
+	// UUIDv4 format: 8-4-4-4-12 hex.
+	parts := strings.Split(got, "-")
+	if len(parts) != 5 || len(parts[0]) != 8 || len(parts[1]) != 4 || len(parts[2]) != 4 || len(parts[3]) != 4 || len(parts[4]) != 12 {
+		t.Errorf("request_id %q is not a UUID", got)
+	}
+	if parts[2][0] != '4' {
+		t.Errorf("version nibble = %c, want 4 (UUIDv4)", parts[2][0])
+	}
+}
+
+func TestUUIDv4Format(t *testing.T) {
+	id := newUUIDv4()
+	parts := strings.Split(id, "-")
+	if len(parts) != 5 || len(parts[0]) != 8 || len(parts[1]) != 4 || len(parts[2]) != 4 || len(parts[3]) != 4 || len(parts[4]) != 12 {
+		t.Errorf("UUID format mismatch: %q", id)
+	}
+	if parts[2][0] != '4' {
+		t.Errorf("version nibble = %c, want 4", parts[2][0])
+	}
+	// Variant bits: first nibble of parts[3] is 8, 9, a, or b.
+	v := parts[3][0]
+	if v != '8' && v != '9' && v != 'a' && v != 'b' {
+		t.Errorf("variant nibble = %c, want one of 8/9/a/b", v)
+	}
+}
+
+func TestClientIPFromRemote(t *testing.T) {
+	cases := map[string]string{
+		"127.0.0.1:54321": "127.0.0.1",
+		"[::1]:54321":     "::1",
+		"10.0.0.1":        "10.0.0.1", // no port, returned as-is
+		"":                "",
+	}
+	for in, want := range cases {
+		if got := clientIPFromRemote(in); got != want {
+			t.Errorf("clientIPFromRemote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
