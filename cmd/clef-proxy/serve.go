@@ -156,7 +156,7 @@ func doServe(ctx context.Context, args []string, stderr io.Writer) int {
 		return exitAuthMisconfig
 	}
 
-	auditWriter, err := buildAuditWriter(cfg.Audit)
+	auditWriter, err := buildAuditWriter(cfg.Audit, logger)
 	if err != nil {
 		logger.Error("audit init", "err", err)
 		return exitInvalidConfig
@@ -222,10 +222,16 @@ func doServe(ctx context.Context, args []string, stderr io.Writer) int {
 }
 
 // buildAuditWriter dispatches on cfg.Destination and constructs the
-// matching audit.Writer. Validation (file required when destination is
-// "file", etc.) has already happened in config.Validate; this function
-// trusts the config struct.
-func buildAuditWriter(cfg config.AuditConfig) (audit.Writer, error) {
+// matching audit.Writer, wrapped in an AsyncWriter so request-path
+// emission never blocks on a slow underlying sink (disk full, journald
+// backpressure). The wrapper drops on a full buffer rather than
+// blocking the proxy hot path.
+//
+// Validation (file required when destination is "file", etc.) has
+// already happened in config.Validate; this function trusts the config
+// struct.
+func buildAuditWriter(cfg config.AuditConfig, logger *slog.Logger) (audit.Writer, error) {
+	var inner audit.Writer
 	switch cfg.Destination {
 	case config.AuditDestinationFile:
 		// File destination requires non-zero size + file count. config
@@ -240,12 +246,17 @@ func buildAuditWriter(cfg config.AuditConfig) (audit.Writer, error) {
 		if maxFiles == 0 {
 			maxFiles = 5
 		}
-		return audit.NewFileWriter(cfg.File, maxSize, maxFiles)
+		w, err := audit.NewFileWriter(cfg.File, maxSize, maxFiles)
+		if err != nil {
+			return nil, err
+		}
+		inner = w
 	default:
 		// Stdout is the locked default; config.applyDefaults guarantees
 		// Destination is non-empty by the time we get here.
-		return audit.NewStdoutWriter(), nil
+		inner = audit.NewStdoutWriter()
 	}
+	return audit.NewAsyncWriter(inner, audit.AsyncOptions{Logger: logger}), nil
 }
 
 func resolveCAPaths(cfg *config.Config) (ca.Paths, error) {
