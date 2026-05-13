@@ -1,6 +1,6 @@
 {
   "name": "@clef-sh/proxy-linux-arm64",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "Bundled clef-proxy binary for Linux ARM64",
   "os": [
     "linux"
